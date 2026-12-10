@@ -8,7 +8,10 @@ use n0_future::{SinkExt, StreamExt};
 use rand::RngExt;
 use time::{Date, OffsetDateTime};
 use tokio::{
-    sync::mpsc::{self, error::TrySendError},
+    sync::{
+        broadcast,
+        mpsc::{self, error::TrySendError},
+    },
     time::MissedTickBehavior,
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
@@ -40,6 +43,68 @@ pub(super) struct Packet {
     src: EndpointId,
     /// The data packet bytes.
     data: Datagrams,
+}
+
+const INTERACTIVE_PACKET_BYTES: usize = 256;
+const BULK_QUEUE_DEPTH: usize = 128;
+
+#[derive(Debug)]
+struct PacketSender {
+    interactive: mpsc::Sender<Packet>,
+    bulk: broadcast::Sender<Packet>,
+}
+
+#[derive(Debug)]
+struct PacketReceiver {
+    interactive: mpsc::Receiver<Packet>,
+    bulk: broadcast::Receiver<Packet>,
+}
+
+fn packet_queue(capacity: usize) -> (PacketSender, PacketReceiver) {
+    let (interactive_tx, interactive_rx) = mpsc::channel(capacity);
+    let (bulk_tx, bulk_rx) = broadcast::channel(capacity.min(BULK_QUEUE_DEPTH));
+    (
+        PacketSender {
+            interactive: interactive_tx,
+            bulk: bulk_tx,
+        },
+        PacketReceiver {
+            interactive: interactive_rx,
+            bulk: bulk_rx,
+        },
+    )
+}
+
+impl PacketSender {
+    fn try_send(&self, packet: Packet) -> Result<(), TrySendError<Packet>> {
+        let bytes = &packet.data.contents;
+        if bytes.len() <= INTERACTIVE_PACKET_BYTES
+            || bytes.first().is_some_and(|header| header & 0x80 != 0)
+        {
+            self.interactive.try_send(packet)
+        } else {
+            self.bulk
+                .send(packet)
+                .map(|_| ())
+                .map_err(|e| TrySendError::Closed(e.0))
+        }
+    }
+}
+
+impl PacketReceiver {
+    async fn recv(&mut self) -> Option<Packet> {
+        loop {
+            tokio::select! {
+                biased;
+                packet = self.interactive.recv() => return packet,
+                packet = self.bulk.recv() => match packet {
+                    Ok(packet) => return Some(packet),
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                }
+            }
+        }
+    }
 }
 
 /// Configuration for a client connection.
@@ -96,7 +161,7 @@ pub(super) struct Client {
     /// Actor handle.
     handle: AbortOnDropHandle<()>,
     /// Channel to send packets intended for the client.
-    packet_queue: mpsc::Sender<Packet>,
+    packet_queue: PacketSender,
     /// Channel to send non-packet messages to the client.
     message_queue: mpsc::Sender<RelayToClientMsg>,
     /// Relay protocol version negotiated for this client.
@@ -125,7 +190,7 @@ impl Client {
         let endpoint_id = guard.endpoint_id;
         let connection_id = guard.connection_id;
 
-        let (packet_send_queue_s, packet_send_queue_r) = mpsc::channel(channel_capacity);
+        let (packet_send_queue_s, packet_send_queue_r) = packet_queue(channel_capacity);
         let (message_send_queue_s, message_send_queue_r) = mpsc::channel(channel_capacity);
         let done = CancellationToken::new();
 
@@ -292,7 +357,7 @@ struct Actor<S> {
     /// Maximum time we wait to complete a write to the client
     timeout: Duration,
     /// Receiver for packets to be sent to the client.
-    packet_send_queue: mpsc::Receiver<Packet>,
+    packet_send_queue: PacketReceiver,
     /// Receiver for non-packet messages to be sent to the client.
     message_send_queue: mpsc::Receiver<RelayToClientMsg>,
     /// Reports the disconnect to access control when dropped.
@@ -361,20 +426,18 @@ where
                     // reset the ping interval, we just received a message
                     ping_interval.reset();
                 }
-                // Second priority, sending regular packets
-                packet = self.packet_send_queue.recv() => {
-                    let packet = packet.ok_or_else(|| e!(RunError::HandleDropped))?;
-                    self.send_packet(packet)
-                        .await
-                        .map_err(|err| e!(RunError::PacketSend, err))?;
-                }
-                // Last priority, sending other message
                 message = self.message_send_queue.recv() => {
                     let message = message.ok_or_else(|| e!(RunError::HandleDropped))?;
                     trace!("send {message:?}");
                     self.write_frame(message)
                         .await
                         .map_err(|err| e!(RunError::WriteFrame, err))?;
+                }
+                packet = self.packet_send_queue.recv() => {
+                    let packet = packet.ok_or_else(|| e!(RunError::HandleDropped))?;
+                    self.send_packet(packet)
+                        .await
+                        .map_err(|err| e!(RunError::PacketSend, err))?;
                 }
                 _ = self.ping_tracker.timeout() => {
                     trace!("pong timed out");
@@ -583,7 +646,7 @@ mod tests {
     async fn test_client_actor_basic() -> Result {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
 
-        let (send_queue_s, send_queue_r) = mpsc::channel(10);
+        let (send_queue_s, send_queue_r) = packet_queue(10);
         let (message_s, message_r) = mpsc::channel(10);
 
         let endpoint_id = SecretKey::from_bytes(&rng.random()).public();
@@ -607,7 +670,13 @@ mod tests {
 
         let done = CancellationToken::new();
         let io_done = done.clone();
-        let handle = tokio::task::spawn(async move { actor.run(io_done).await });
+        let full_datagram = vec![0x40; 1200];
+        send_queue_s
+            .try_send(Packet {
+                src: endpoint_id,
+                data: Datagrams::from(&full_datagram),
+            })
+            .std_context("queue full-size datagram")?;
 
         // Write tests
         println!("-- write");
@@ -619,10 +688,8 @@ mod tests {
             src: endpoint_id,
             data: Datagrams::from(&data[..]),
         };
-        send_queue_s
-            .send(packet.clone())
-            .await
-            .std_context("send")?;
+        send_queue_s.try_send(packet.clone()).std_context("send")?;
+        let handle = tokio::task::spawn(async move { actor.run(io_done).await });
         let frame = recv_frame(FrameType::RelayToClientDatagram, &mut io_rw)
             .await
             .anyerr()?;
@@ -631,6 +698,16 @@ mod tests {
             RelayToClientMsg::Datagrams {
                 remote_endpoint_id: endpoint_id,
                 datagrams: data.to_vec().into()
+            }
+        );
+
+        assert_eq!(
+            recv_frame(FrameType::RelayToClientDatagram, &mut io_rw)
+                .await
+                .anyerr()?,
+            RelayToClientMsg::Datagrams {
+                remote_endpoint_id: endpoint_id,
+                datagrams: full_datagram.into(),
             }
         );
 

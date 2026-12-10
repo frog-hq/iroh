@@ -392,7 +392,19 @@ impl RemoteStateActor {
                 self.handle_msg_add_connection(handle, tx);
             }
             RemoteStateMessage::ResolveRemote(addrs, tx) => {
+                let relays: Vec<_> = addrs
+                    .iter()
+                    .filter_map(|addr| match addr {
+                        TransportAddr::Relay(url) => Some(transports::FourTuple::from_remote(
+                            (url.clone(), self.state.endpoint_id).into(),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
                 self.state.handle_msg_resolve_remote(addrs, tx);
+                for addr in relays {
+                    self.open_path_on_all_conns(&addr);
+                }
             }
             RemoteStateMessage::RemoteInfo(tx) => {
                 let addrs = self.state.paths.to_remote_addrs();
@@ -456,10 +468,7 @@ impl RemoteStateActor {
                 .state
                 .register_and_configure_path(conn_id, conn_state, &path);
 
-            if let Some(path_remote) = path_remote
-                && !path_remote.is_relay()
-                && conn.side().is_client()
-            {
+            if path_remote.is_some() && conn.side().is_client() {
                 // We may have raced this with a relay address.  Try and add any
                 // relay addresses we have back.
                 let relays = self

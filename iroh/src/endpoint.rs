@@ -1079,6 +1079,53 @@ impl Endpoint {
         Ok(conn)
     }
 
+    /// Starts the handshake on direct addresses and the lowest combined relay cost.
+    #[cfg(feature = "unstable-net-report")]
+    pub async fn connect_with_relay_costs(
+        &self,
+        addr: EndpointAddr,
+        alpn: &[u8],
+        remote_cost_ms: &std::collections::BTreeMap<String, u64>,
+    ) -> Result<Connection, ConnectError> {
+        const FALLBACK_DELAY: std::time::Duration = std::time::Duration::from_millis(120);
+        let preferred = self.net_report().get().and_then(|report| {
+            report
+                .relay_latency
+                .iter()
+                .filter_map(|(_, url, latency)| {
+                    let remote = remote_cost_ms.get(url.as_str())?;
+                    addr.addrs
+                        .contains(&TransportAddr::Relay(url.clone()))
+                        .then(|| {
+                            (
+                                remote.saturating_add(latency.as_millis() as u64),
+                                url.clone(),
+                            )
+                        })
+                })
+                .min()
+                .map(|(_, url)| url)
+        });
+        let Some(preferred) = preferred.filter(|_| addr.relay_urls().count() > 1) else {
+            return self.connect(addr, alpn).await;
+        };
+        let mut first = addr.clone();
+        first
+            .addrs
+            .retain(|hint| !matches!(hint, TransportAddr::Relay(url) if url != &preferred));
+        let attempt = self.connect(first, alpn);
+        tokio::pin!(attempt);
+        let early = tokio::select! {
+            result = &mut attempt => Some(result),
+            _ = n0_future::time::sleep(FALLBACK_DELAY) => None,
+        };
+        let _ = self.inner.resolve_remote(addr).await;
+        match early {
+            Some(result) => result,
+            None => attempt.await,
+        }
+    }
+
     /// Starts a connection attempt with a remote [`Endpoint`].
     ///
     /// Like [`Endpoint::connect`] (see also its docs for general details), but allows for a more

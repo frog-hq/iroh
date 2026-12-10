@@ -21,6 +21,8 @@ const DIRECT_RTT_FLOOR: Duration = Duration::from_millis(180);
 const DIRECT_RTT_SLACK: Duration = Duration::from_millis(80);
 const DIRECT_RTT_FACTOR: f64 = 1.8;
 const DIRECT_LOSS_PERCENT: f64 = 5.0;
+const DIRECT_ADMISSION_LOSS_PERCENT: f64 = 2.0;
+const DIRECT_ADMISSION_RTT_SLACK: Duration = Duration::from_millis(40);
 const HEALTHY_RELAY_LOSS_PERCENT: f64 = 1.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -147,8 +149,16 @@ impl PathSelector for BiasedRttPathSelector {
             let mut key = self.sort_key(network_path, rtt);
             if network_path.is_ip()
                 && healthy_relay_rtt.is_some_and(|relay_rtt| {
-                    rtt > DIRECT_RTT_FLOOR
-                        .max(relay_rtt.mul_f64(DIRECT_RTT_FACTOR) + DIRECT_RTT_SLACK)
+                    let promoting = current.is_none_or(|path| path.is_relay());
+                    (promoting
+                        && (ctx.hold_direct
+                            || rtt > relay_rtt + DIRECT_ADMISSION_RTT_SLACK
+                            || psd
+                                .loss_percent()
+                                .is_some_and(|loss| loss >= DIRECT_ADMISSION_LOSS_PERCENT)))
+                        || rtt
+                            > DIRECT_RTT_FLOOR
+                                .max(relay_rtt.mul_f64(DIRECT_RTT_FACTOR) + DIRECT_RTT_SLACK)
                         || psd
                             .loss_percent()
                             .is_some_and(|loss| loss >= DIRECT_LOSS_PERCENT)
@@ -274,8 +284,12 @@ mod tests {
         let direct = v4(1);
         let relay = relay(1);
         assert_eq!(
-            select_with_default(None, vec![psd(&direct, 100), psd(&relay, 10)]),
+            select_with_default(None, vec![psd(&direct, 45), psd(&relay, 10)]),
             Some(direct.clone()),
+        );
+        assert_eq!(
+            select_with_default(Some(&relay), vec![psd(&direct, 100), psd(&relay, 10)]),
+            None,
         );
         assert_eq!(
             select_with_default(Some(&direct), vec![psd(&direct, 332), psd(&relay, 110)]),

@@ -64,6 +64,8 @@ const GOOD_ENOUGH_LATENCY: Duration = Duration::from_millis(10);
 /// Even if we have some non-relay route that works.
 const UPGRADE_INTERVAL: Duration = Duration::from_secs(60);
 const QUALITY_INTERVAL: Duration = Duration::from_secs(2);
+const INITIAL_DIRECT_COOLDOWN: Duration = Duration::from_secs(30);
+const MAX_DIRECT_COOLDOWN: Duration = Duration::from_secs(120);
 const LOSS_WINDOW: Duration = Duration::from_secs(3);
 const DIRECT_REPROBE: [Duration; 4] = [
     Duration::from_secs(5),
@@ -160,6 +162,8 @@ struct State {
     ///
     /// We only select a path once the path is functional in Noq.
     selected_path: Option<transports::FourTuple>,
+    direct_hold_until: Option<Instant>,
+    direct_cooldown: Duration,
     /// Time at which we should schedule the next holepunch attempt.
     scheduled_holepunch: Option<Instant>,
     /// When to next attempt opening paths in [`Self::pending_open_paths`].
@@ -204,6 +208,8 @@ impl RemoteStateActor {
                 paths: RemotePathState::new(metrics),
                 last_holepunch: None,
                 selected_path: Default::default(),
+                direct_hold_until: None,
+                direct_cooldown: INITIAL_DIRECT_COOLDOWN,
                 scheduled_holepunch: None,
                 scheduled_open_path: None,
                 pending_open_paths: VecDeque::new(),
@@ -690,7 +696,11 @@ impl RemoteStateActor {
     fn select_path(&mut self) {
         let current_path = self.state.selected_path.as_ref();
         let selected_addr = {
-            let ctx = PathSelectionContext::new(current_path, &self.connections);
+            let mut ctx = PathSelectionContext::new(current_path, &self.connections);
+            ctx.hold_direct = self
+                .state
+                .direct_hold_until
+                .is_some_and(|until| Instant::now() < until);
             self.state.path_selector.select(&ctx).selected().cloned()
         };
 
@@ -698,6 +708,19 @@ impl RemoteStateActor {
             && self.state.selected_path.as_ref() != Some(&addr)
         {
             let prev_remote = self.state.selected_path.replace(addr.clone());
+            if addr.is_relay() && prev_remote.as_ref().is_some_and(|p| p.is_ip()) {
+                let now = Instant::now();
+                if self
+                    .state
+                    .direct_hold_until
+                    .is_some_and(|until| now.saturating_duration_since(until) > MAX_DIRECT_COOLDOWN)
+                {
+                    self.state.direct_cooldown = INITIAL_DIRECT_COOLDOWN;
+                }
+                self.state.direct_hold_until = Some(now + self.state.direct_cooldown);
+                self.state.direct_cooldown =
+                    (self.state.direct_cooldown * 2).min(MAX_DIRECT_COOLDOWN);
+            }
             event!(
                 target: "iroh::_events::path::selected",
                 Level::DEBUG,
@@ -1412,6 +1435,7 @@ impl ConnectionState {
 #[derive(Debug)]
 #[cfg_attr(not(feature = "unstable-custom-transports"), allow(unreachable_pub))]
 pub struct PathSelectionContext<'a> {
+    pub(crate) hold_direct: bool,
     current: Option<&'a transports::FourTuple>,
     source: PathsSource<'a>,
 }
@@ -1433,6 +1457,7 @@ impl<'a> PathSelectionContext<'a> {
     ) -> Self {
         Self {
             current,
+            hold_direct: false,
             source: PathsSource::Live(connections),
         }
     }
@@ -1445,6 +1470,7 @@ impl<'a> PathSelectionContext<'a> {
     ) -> Self {
         Self {
             current,
+            hold_direct: false,
             source: PathsSource::Test(paths),
         }
     }

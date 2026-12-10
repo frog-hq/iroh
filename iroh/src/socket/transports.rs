@@ -69,12 +69,12 @@ type CustomTransportsWatcher =
     n0_watcher::Join<Vec<CustomAddr>, n0_watcher::Direct<Vec<CustomAddr>>>;
 /// Combined watcher type for all relay transports
 type RelayTransportsWatcher = n0_watcher::Join<
-    Option<(RelayUrl, EndpointId)>,
-    n0_watcher::Map<n0_watcher::Direct<Option<RelayStatus>>, Option<(RelayUrl, EndpointId)>>,
+    Vec<(RelayUrl, EndpointId)>,
+    n0_watcher::Map<n0_watcher::Direct<Vec<RelayStatus>>, Vec<(RelayUrl, EndpointId)>>,
 >;
 
 pub(super) type HomeRelayWatcher = n0_watcher::Map<
-    n0_watcher::Join<Option<RelayStatus>, n0_watcher::Direct<Option<RelayStatus>>>,
+    n0_watcher::Join<Vec<RelayStatus>, n0_watcher::Direct<Vec<RelayStatus>>>,
     Vec<RelayStatus>,
 >;
 

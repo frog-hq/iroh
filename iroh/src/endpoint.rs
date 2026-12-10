@@ -144,6 +144,7 @@ pub struct Builder {
     max_tls_tickets: usize,
     hooks: EndpointHooksList,
     path_selector: Arc<dyn PathSelector>,
+    secondary_home_relay: bool,
     portmapper_config: PortmapperConfig,
     net_report_config: NetReportConfig,
     crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
@@ -212,6 +213,7 @@ impl Builder {
             transports,
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            secondary_home_relay: false,
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             crypto_provider: None,
@@ -275,6 +277,7 @@ impl Builder {
             metrics,
             hooks: self.hooks,
             path_selector: self.path_selector,
+            secondary_home_relay: self.secondary_home_relay,
             portmapper_config: self.portmapper_config,
             net_report_config: self.net_report_config,
             static_config,
@@ -496,6 +499,12 @@ impl Builder {
             }
         }
         Ok(self)
+    }
+
+    /// Maintain a second home connection when two relays respond to probes.
+    pub fn secondary_home_relay(mut self, enabled: bool) -> Self {
+        self.secondary_home_relay = enabled;
+        self
     }
 
     /// Removes all IP based transports.

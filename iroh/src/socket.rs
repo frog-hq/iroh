@@ -188,6 +188,7 @@ pub(crate) struct Options {
     pub(crate) metrics: EndpointMetrics,
     pub(crate) hooks: EndpointHooksList,
     pub(crate) path_selector: Arc<dyn PathSelector>,
+    pub(crate) secondary_home_relay: bool,
     pub(crate) portmapper_config: portmapper::PortmapperConfig,
     pub(crate) net_report_config: crate::net_report::NetReportConfig,
 
@@ -889,6 +890,7 @@ impl EndpointInner {
             metrics,
             hooks,
             path_selector,
+            secondary_home_relay,
             portmapper_config,
             net_report_config,
             static_config,
@@ -924,6 +926,7 @@ impl EndpointInner {
 
         let relay_actor_config = RelayActorConfig {
             my_relay: HomeRelayWatch::default(),
+            secondary_home_relay,
             secret_key: secret_key.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: dns_resolver.clone(),
@@ -2180,6 +2183,7 @@ mod tests {
             metrics: Default::default(),
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            secondary_home_relay: false,
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             static_config,
@@ -2596,6 +2600,7 @@ mod tests {
             metrics: Default::default(),
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            secondary_home_relay: false,
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             static_config,

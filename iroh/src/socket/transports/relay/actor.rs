@@ -867,6 +867,7 @@ pub(super) struct RelayActor {
 #[derive(Debug, Clone)]
 pub(crate) struct Config {
     pub my_relay: HomeRelayWatch,
+    pub secondary_home_relay: bool,
     pub secret_key: SecretKey,
     #[cfg(not(wasm_browser))]
     pub dns_resolver: DnsResolver,
@@ -946,51 +947,63 @@ impl Eq for RelayConnectionState {}
 ///
 /// # Write discipline
 ///
-/// The [`RelayActor`] writes the URL (via [`Self::set`] and [`Self::clear`]).
+/// The [`RelayActor`] writes the URL (via [`Self::update_homes`]).
 /// Each [`ActiveRelayActor`] updates only the status (via [`Self::set_status`]),
 /// which guards against stale writes: if another relay has become home since this actor
 /// was designated, the write is silently dropped.
 #[derive(Debug, Clone)]
 pub(crate) struct HomeRelayWatch {
-    inner: Watchable<Option<RelayStatus>>,
+    inner: Watchable<Vec<RelayStatus>>,
+    writers: Arc<std::sync::Mutex<()>>,
 }
 
 impl Default for HomeRelayWatch {
     fn default() -> Self {
         Self {
-            inner: Watchable::new(None),
+            inner: Watchable::new(Vec::new()),
+            writers: Default::default(),
         }
     }
 }
 
 impl HomeRelayWatch {
-    /// Set the home relay URL and status. Used by [`RelayActor`] on relay changes.
-    fn set(&self, url: RelayUrl, state: RelayConnectionState) {
-        let _ = self.inner.set(Some(RelayStatus::new(url, state)));
+    fn update_homes(&self, urls: &[RelayUrl]) {
+        let _guard = self
+            .writers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old = self.inner.get();
+        let homes = urls
+            .iter()
+            .map(|url| {
+                old.iter()
+                    .find(|s| s.url() == url)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        RelayStatus::new(url.clone(), RelayConnectionState::Connecting)
+                    })
+            })
+            .collect();
+        let _ = self.inner.set(homes);
     }
 
-    /// Clear the home relay (no preferred relay). Used by [`RelayActor`].
-    fn clear(&self) {
-        let _ = self.inner.set(None);
-    }
-
-    /// Update the status, but only if `url` is still the current home relay.
-    ///
-    /// This is the only write method [`ActiveRelayActor`] should use. It prevents a
-    /// demoted actor from overwriting a newer home relay's status: the [`RelayActor`]
-    /// updates the URL in the watchable *before* sending `SetHomeRelay(false)`, so by
-    /// the time the old actor tries to write, the URL no longer matches.
     fn set_status(&self, url: &RelayUrl, state: RelayConnectionState) {
-        if self.inner.get().as_ref().map(RelayStatus::url) == Some(url) {
-            let _ = self.inner.set(Some(RelayStatus::new(url.clone(), state)));
+        let _guard = self
+            .writers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut homes = self.inner.get();
+        if let Some(slot) = homes.iter_mut().find(|home| home.url() == url) {
+            *slot = RelayStatus::new(url.clone(), state);
+            let _ = self.inner.set(homes);
         }
     }
 
-    fn get(&self) -> Option<RelayStatus> {
-        self.inner.get()
+    fn contains(&self, url: &RelayUrl) -> bool {
+        self.inner.get().iter().any(|status| status.url() == url)
     }
 
-    pub(crate) fn watch(&self) -> n0_watcher::Direct<Option<RelayStatus>> {
+    pub(crate) fn watch(&self) -> n0_watcher::Direct<Vec<RelayStatus>> {
         self.inner.watch()
     }
 }
@@ -1122,45 +1135,49 @@ impl RelayActor {
     }
 
     async fn on_network_change(&mut self, report: Report) {
-        let prev = self.config.my_relay.get();
-        let prev_url = prev.as_ref().map(RelayStatus::url);
-        if report.preferred_relay.as_ref() == prev_url {
-            // No change.
+        let mut homes = Vec::new();
+        if let Some(primary) = report.preferred_relay {
+            let secondary = self
+                .config
+                .secondary_home_relay
+                .then(|| {
+                    report
+                        .relay_latency
+                        .iter()
+                        .filter(|(_, url, _)| *url != &primary)
+                        .min_by_key(|(_, _, latency)| *latency)
+                        .map(|(_, url, _)| url.clone())
+                })
+                .flatten();
+            homes.push(primary);
+            homes.extend(secondary);
+        }
+        if self
+            .config
+            .my_relay
+            .inner
+            .get()
+            .iter()
+            .map(RelayStatus::url)
+            .eq(homes.iter())
+        {
             return;
         }
-
-        if let Some(relay_url) = report.preferred_relay {
-            self.config.metrics.relay_home_change.inc();
-
-            // On change, notify all currently connected relay servers and
-            // start connecting to our home relay if we are not already.
-            info!("home is now relay {}, was {:?}", relay_url, prev_url);
-            // Publish `Connecting` initially. If an `ActiveRelayActor` already
-            // exists for this URL it will republish its actual status (e.g.
-            // `Connected`) when it receives the `SetHomeRelay(true)` message
-            // sent below.
-            self.config
-                .my_relay
-                .set(relay_url.clone(), RelayConnectionState::Connecting);
-            self.set_home_relay(relay_url).await;
-        } else {
-            self.config.my_relay.clear();
-        }
-    }
-
-    async fn set_home_relay(&mut self, home_url: RelayUrl) {
-        let home_url_ref = &home_url;
-        n0_future::join_all(self.active_relays.iter().map(|(url, handle)| async move {
-            let is_preferred = url == home_url_ref;
-            handle
-                .inbox_addr
-                .send(ActiveRelayMessage::SetHomeRelay(is_preferred))
-                .await
-                .ok()
+        self.config.metrics.relay_home_change.inc();
+        self.config.my_relay.update_homes(&homes);
+        n0_future::join_all(self.active_relays.iter().map(|(url, handle)| {
+            let is_home = homes.contains(url);
+            async move {
+                let _ = handle
+                    .inbox_addr
+                    .send(ActiveRelayMessage::SetHomeRelay(is_home))
+                    .await;
+            }
         }))
         .await;
-        // Ensure we have an ActiveRelayActor for the current home relay.
-        self.active_relay_handle(home_url);
+        for url in homes {
+            self.active_relay_handle(url);
+        }
     }
 
     /// Returns the handle for the [`ActiveRelayActor`] to reach `remote_endpoint`.
@@ -1216,7 +1233,7 @@ impl RelayActor {
             Some(e) => e.clone(),
             None => {
                 let handle = self.start_active_relay(url.clone());
-                if Some(&url) == self.config.my_relay.get().as_ref().map(RelayStatus::url)
+                if self.config.my_relay.contains(&url)
                     && let Err(err) = handle
                         .inbox_addr
                         .try_send(ActiveRelayMessage::SetHomeRelay(true))
@@ -1330,7 +1347,7 @@ impl RelayActor {
             .retain(|_url, handle| !handle.inbox_addr.is_closed());
 
         // Make sure home relay exists
-        if let Some(status) = self.config.my_relay.get() {
+        for status in self.config.my_relay.inner.get() {
             self.active_relay_handle(status.url().clone());
         }
         self.log_active_relay();
@@ -1757,20 +1774,20 @@ mod tests {
         let b: RelayUrl = "https://b.example.com".parse().unwrap();
 
         // Actor A becomes home and connects
-        watch.set(a.clone(), RelayConnectionState::Connecting);
+        watch.update_homes(std::slice::from_ref(&a));
         watch.set_status(&a, RelayConnectionState::Connected);
         assert_eq!(
-            watch.get(),
+            watch.inner.get().first().cloned(),
             Some(RelayStatus::new(a.clone(), RelayConnectionState::Connected)),
         );
 
         // RelayActor migrates home to B
-        watch.set(b.clone(), RelayConnectionState::Connecting);
+        watch.update_homes(std::slice::from_ref(&b));
 
         // Old actor A tries to write -- rejected because URL changed
         watch.set_status(&a, RelayConnectionState::Disconnected { last_error: None });
         assert_eq!(
-            watch.get(),
+            watch.inner.get().first().cloned(),
             Some(RelayStatus::new(
                 b.clone(),
                 RelayConnectionState::Connecting
@@ -1780,7 +1797,7 @@ mod tests {
         // Actor B writes normally
         watch.set_status(&b, RelayConnectionState::Connected);
         assert_eq!(
-            watch.get(),
+            watch.inner.get().first().cloned(),
             Some(RelayStatus::new(b, RelayConnectionState::Connected)),
         );
     }

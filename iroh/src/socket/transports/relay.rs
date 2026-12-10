@@ -25,7 +25,7 @@ pub(crate) use self::actor::{Config as RelayActorConfig, HomeRelayWatch, RelayCo
 use self::actor::{RelayActor, RelayActorMessage, RelayRecvDatagram, RelaySendItem};
 
 type RelayAddrWatcher =
-    n0_watcher::Map<n0_watcher::Direct<Option<RelayStatus>>, Option<(RelayUrl, EndpointId)>>;
+    n0_watcher::Map<n0_watcher::Direct<Vec<RelayStatus>>, Vec<(RelayUrl, EndpointId)>>;
 
 #[derive(Debug)]
 pub(crate) struct RelayTransport {
@@ -179,12 +179,15 @@ impl RelayTransport {
 
     pub(super) fn local_addr_watch(&self) -> RelayAddrWatcher {
         let my_endpoint_id = self.my_endpoint_id;
-        self.my_relay
-            .watch()
-            .map(move |status| status.map(|status| (status.url().clone(), my_endpoint_id)))
+        self.my_relay.watch().map(move |homes| {
+            homes
+                .into_iter()
+                .map(|status| (status.url().clone(), my_endpoint_id))
+                .collect()
+        })
     }
 
-    pub(super) fn my_relay_status(&self) -> n0_watcher::Direct<Option<RelayStatus>> {
+    pub(super) fn my_relay_status(&self) -> n0_watcher::Direct<Vec<RelayStatus>> {
         self.my_relay.watch()
     }
 

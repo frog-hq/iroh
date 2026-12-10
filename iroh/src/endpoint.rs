@@ -1658,6 +1658,13 @@ impl Endpoint {
         self.inner.network_change().await;
     }
 
+    /// Revalidate sockets and paths after returning from application suspension.
+    pub async fn resume_network(&self) {
+        if !self.is_closed() {
+            self.inner.force_network_change(true).await;
+        }
+    }
+
     // # Methods to update internal state.
 
     /// Sets the initial user-defined data to be published in Address Lookups for this endpoint.

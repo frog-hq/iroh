@@ -740,6 +740,17 @@ impl RemoteStateActor {
                     continue;
                 };
 
+                let alternative_open = conn_state.paths.iter().any(|(id, addr)| {
+                    addr == &selected && conn_state.samples.get(id).is_some_and(|s| !s.stalled)
+                });
+                if conn.side().is_client()
+                    && path_remote != &selected
+                    && alternative_open
+                    && conn_state.samples.get(path_id).is_some_and(|s| s.stalled)
+                {
+                    let _ = path.close();
+                    continue;
+                }
                 // Closes redundant IP paths so that at most one remains per connection.
                 //
                 // Relay and custom paths are kept open. Only the client closes paths,

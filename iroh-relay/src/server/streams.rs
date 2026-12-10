@@ -216,6 +216,16 @@ impl MaybeTlsStream {
             Self::Tls(tls_stream) => tls_stream.get_ref().0,
         };
 
+        #[cfg(target_os = "linux")]
+        {
+            const TCP_UNSENT_LIMIT_BYTES: u32 = 64 * 1024;
+            if let Err(error) =
+                socket2::SockRef::from(stream).set_tcp_notsent_lowat(TCP_UNSENT_LIMIT_BYTES)
+            {
+                warn!(%error, "could not bound unsent TCP bytes");
+            }
+        }
+
         if stream.set_nodelay(true).is_err() {
             use std::sync::atomic::Ordering::Relaxed;
 

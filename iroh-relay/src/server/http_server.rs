@@ -657,8 +657,12 @@ impl RelayServiceWithNotify {
 
         // Now return a 101 Response saying we agree to the upgrade to the
         // websocket upgrade protocol
-        Ok(self
-            .build_response()
+        let mut response = self.build_response();
+        if let Some(limit) = self.service.0.rate_limit.borrow().as_ref() {
+            let bits_per_second = u64::from(limit.bytes_per_second.get()) * 8;
+            response = response.header(crate::http::RELAY_LIMIT_BPS, bits_per_second);
+        }
+        Ok(response
             .status(StatusCode::SWITCHING_PROTOCOLS)
             .header(
                 UPGRADE,

@@ -3,6 +3,8 @@
 use http::{HeaderName, HeaderValue};
 use n0_error::stack_error;
 
+pub(crate) const RELAY_LIMIT_BPS: HeaderName = HeaderName::from_static("x-frog-relay-limit-bps");
+
 #[cfg(feature = "server")]
 pub(crate) const WEBSOCKET_UPGRADE_PROTOCOL: &str = "websocket";
 #[cfg(feature = "server")] // only used in the server for now

@@ -366,6 +366,11 @@ impl ClientBuilder {
 
         Ok(Client {
             conn,
+            limit_bps: response
+                .headers()
+                .get(crate::http::RELAY_LIMIT_BPS)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse().ok()),
             local_addr: Some(local_addr),
         })
     }
@@ -438,6 +443,7 @@ impl ClientBuilder {
 
         Ok(Client {
             conn,
+            limit_bps: None,
             local_addr: None,
         })
     }
@@ -446,11 +452,17 @@ impl ClientBuilder {
 /// A relay client.
 #[derive(Debug)]
 pub struct Client {
+    limit_bps: Option<std::num::NonZeroU64>,
     conn: Conn,
     local_addr: Option<SocketAddr>,
 }
 
 impl Client {
+    /// Configured receive capacity advertised by the connected relay in bits per second.
+    pub fn limit_bps(&self) -> Option<std::num::NonZeroU64> {
+        self.limit_bps
+    }
+
     /// Splits the client into a sink and a stream.
     pub fn split(self) -> (ClientStream, ClientSink) {
         let (sink, stream) = split(self.conn);

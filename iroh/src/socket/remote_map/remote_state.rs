@@ -746,6 +746,7 @@ impl RemoteStateActor {
                 // to avoid the client and server independently closing different paths
                 // and racing to abandon the last one.
                 if conn.side().is_client()
+                    && selected.is_ip()
                     && path_remote.is_ip()
                     && path_remote != &selected
                     && conn_state.paths.values().filter(|a| a.is_ip()).count() > 1
@@ -801,7 +802,11 @@ impl RemoteStateActor {
                     state.samples.entry(*id).or_default().observe(now, &stats);
                 }
             }
-            if traffic != state.traffic {
+            let stalled = state.paths.iter().any(|(id, addr)| {
+                Some(addr) == self.state.selected_path.as_ref()
+                    && state.samples.get(id).is_some_and(|s| s.stalled)
+            });
+            if traffic != state.traffic || stalled {
                 active = true;
                 state.traffic = traffic;
                 for (id, addr) in &state.paths {
@@ -1311,12 +1316,20 @@ struct ConnectionState {
 struct LossWindow {
     samples: VecDeque<(Instant, u64, u64)>,
     percent: Option<f64>,
+    rx_progress: Option<(u64, u64, Instant)>,
+    stalled: bool,
 }
 
 impl LossWindow {
     fn observe(&mut self, now: Instant, stats: &PathStats) {
         let sent = stats.udp_tx.datagrams;
         let lost = stats.lost_packets;
+        let received = stats.udp_rx.datagrams;
+        let progress = self.rx_progress.get_or_insert((received, sent, now));
+        if progress.0 != received {
+            *progress = (received, sent, now);
+        }
+        self.stalled = sent > progress.1 && now.duration_since(progress.2) >= LOSS_WINDOW;
         while self
             .samples
             .get(1)
@@ -1446,7 +1459,10 @@ impl<'a> PathSelectionContext<'a> {
                                 addr,
                                 *path_id,
                                 conn.clone(),
-                                state.samples.get(path_id).and_then(|s| s.percent),
+                                state
+                                    .samples
+                                    .get(path_id)
+                                    .and_then(|s| if s.stalled { Some(100.0) } else { s.percent }),
                             )
                         })
                     }),

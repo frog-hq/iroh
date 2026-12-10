@@ -63,7 +63,7 @@ const GOOD_ENOUGH_LATENCY: Duration = Duration::from_millis(10);
 ///
 /// Even if we have some non-relay route that works.
 const UPGRADE_INTERVAL: Duration = Duration::from_secs(60);
-const QUALITY_INTERVAL: Duration = Duration::from_secs(2);
+pub(super) const QUALITY_INTERVAL: Duration = Duration::from_secs(2);
 const INITIAL_DIRECT_COOLDOWN: Duration = Duration::from_secs(30);
 const MAX_DIRECT_COOLDOWN: Duration = Duration::from_secs(120);
 const LOSS_WINDOW: Duration = Duration::from_secs(3);
@@ -222,6 +222,7 @@ impl RemoteStateActor {
     pub(super) fn start(
         self,
         initial_msgs: Vec<RemoteStateMessage>,
+        quality: tokio::sync::watch::Receiver<()>,
         tasks: &mut JoinSet<(EndpointId, Vec<RemoteStateMessage>)>,
         shutdown_token: CancellationToken,
         parent_span: Span,
@@ -235,7 +236,7 @@ impl RemoteStateActor {
         // first create the actor, which is often very confusing as it then keeps those
         // spans for all logging of the actor.
         tasks.spawn(
-            self.run(initial_msgs, rx, shutdown_token)
+            self.run(initial_msgs, rx, quality, shutdown_token)
                 .instrument(info_span!(
                     parent: parent_span,
                     "RemoteStateActor",
@@ -254,6 +255,7 @@ impl RemoteStateActor {
         mut self,
         initial_msgs: Vec<RemoteStateMessage>,
         mut inbox: mpsc::Receiver<RemoteStateMessage>,
+        mut quality: tokio::sync::watch::Receiver<()>,
         shutdown_token: CancellationToken,
     ) -> (EndpointId, Vec<RemoteStateMessage>) {
         trace!("actor started");
@@ -265,8 +267,6 @@ impl RemoteStateActor {
 
         let check_connections = time::interval(UPGRADE_INTERVAL);
         n0_future::pin!(check_connections);
-        let quality = time::interval(QUALITY_INTERVAL);
-        n0_future::pin!(quality);
         let mut relay_since = None;
         let mut probe_step = 0;
 
@@ -335,7 +335,7 @@ impl RemoteStateActor {
                 Some(item) = maybe_next(self.state.address_lookup_stream.as_mut()), if self.state.address_lookup_stream.is_some() => {
                     self.state.handle_address_lookup_item(item);
                 }
-                _ = quality.tick(), if !self.connections.is_empty() => {
+                Ok(()) = quality.changed(), if !self.connections.is_empty() => {
                     let now = Instant::now();
                     let active = self.sample_paths(now);
                     if active {

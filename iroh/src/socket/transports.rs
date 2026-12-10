@@ -1378,6 +1378,7 @@ impl noq::UdpSender for Sender {
         // Noq eventually considers the packets that had send errors as lost and will try
         // and re-send them.
         let mapped_addr = self.mapped_addr(noq_transmit)?;
+        self.sock.quality_activity.record_transmit();
 
         let network_path = match mapped_addr {
             MultipathMappedAddr::Mixed(mapped_addr) => {

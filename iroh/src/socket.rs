@@ -335,6 +335,7 @@ impl ShutdownState {
 /// possible.
 #[derive(Debug)]
 pub(crate) struct Socket {
+    quality_activity: Arc<remote_map::QualityActivity>,
     /// Read-only view of the per-remote `RemoteStateActor` inboxes.
     ///
     /// Lets callers send to an existing `RemoteStateActor` without going through
@@ -991,6 +992,7 @@ impl EndpointInner {
         let home_relay_watch = transports.home_relay_watch();
 
         let sock = Arc::new(Socket {
+            quality_activity: remote_map.quality_activity(),
             remote_actors: remote_map.senders(),
             shutdown: shutdown_state,
             ipv6_reported,

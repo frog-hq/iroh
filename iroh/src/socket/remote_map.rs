@@ -68,6 +68,44 @@ pub(crate) struct RemoteMap {
     tasks: Tasks,
 }
 
+#[derive(Debug)]
+pub(super) struct QualityActivity {
+    started: n0_future::time::Instant,
+    next_ms: std::sync::atomic::AtomicU64,
+    updates: tokio::sync::watch::Sender<()>,
+}
+
+impl Default for QualityActivity {
+    fn default() -> Self {
+        Self {
+            started: n0_future::time::Instant::now(),
+            next_ms: Default::default(),
+            updates: tokio::sync::watch::channel(()).0,
+        }
+    }
+}
+
+impl QualityActivity {
+    pub(super) fn record_transmit(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = self.started.elapsed().as_millis() as u64;
+        let next = self.next_ms.load(Relaxed);
+        if now >= next
+            && self
+                .next_ms
+                .compare_exchange(
+                    next,
+                    now.saturating_add(remote_state::QUALITY_INTERVAL.as_millis() as u64),
+                    Relaxed,
+                    Relaxed,
+                )
+                .is_ok()
+        {
+            self.updates.send_replace(());
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MappedAddrs {
     /// The mapping between [`EndpointId`]s and [`EndpointIdMappedAddr`]s.
@@ -126,6 +164,7 @@ pub(super) fn to_transport_addr(
 /// When this is dropped, this will abort all tasks.
 #[derive(Debug)]
 struct Tasks {
+    quality: Arc<QualityActivity>,
     //
     // State required for spawning new actors.
     //
@@ -165,6 +204,7 @@ impl RemoteMap {
             mapped_addrs: Default::default(),
             senders: Default::default(),
             tasks: Tasks {
+                quality: Default::default(),
                 metrics,
                 local_direct_addrs,
                 address_lookup,
@@ -310,6 +350,10 @@ impl RemoteMap {
         }
     }
 
+    pub(super) fn quality_activity(&self) -> Arc<QualityActivity> {
+        self.tasks.quality.clone()
+    }
+
     pub(super) fn senders(&self) -> ReadOnlyMap<EndpointId, mpsc::Sender<RemoteStateMessage>> {
         self.senders.read_only()
     }
@@ -338,6 +382,7 @@ impl Tasks {
         )
         .start(
             initial_msgs,
+            self.quality.updates.subscribe(),
             &mut self.tasks,
             self.shutdown_token.clone(),
             self.span.clone(),

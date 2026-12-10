@@ -63,6 +63,14 @@ const GOOD_ENOUGH_LATENCY: Duration = Duration::from_millis(10);
 ///
 /// Even if we have some non-relay route that works.
 const UPGRADE_INTERVAL: Duration = Duration::from_secs(60);
+const QUALITY_INTERVAL: Duration = Duration::from_secs(2);
+const LOSS_WINDOW: Duration = Duration::from_secs(3);
+const DIRECT_REPROBE: [Duration; 4] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
 
 /// The time after which an idle [`RemoteStateActor`] stops.
 ///
@@ -251,6 +259,10 @@ impl RemoteStateActor {
 
         let check_connections = time::interval(UPGRADE_INTERVAL);
         n0_future::pin!(check_connections);
+        let quality = time::interval(QUALITY_INTERVAL);
+        n0_future::pin!(quality);
+        let mut relay_since = None;
+        let mut probe_step = 0;
 
         loop {
             let scheduled_path_open = match self.state.scheduled_open_path {
@@ -317,8 +329,25 @@ impl RemoteStateActor {
                 Some(item) = maybe_next(self.state.address_lookup_stream.as_mut()), if self.state.address_lookup_stream.is_some() => {
                     self.state.handle_address_lookup_item(item);
                 }
+                _ = quality.tick(), if !self.connections.is_empty() => {
+                    let now = Instant::now();
+                    let active = self.sample_paths(now);
+                    if active {
+                        self.select_path();
+                    }
+                    if !active || !self.state.selected_path.as_ref().is_some_and(|path| path.is_relay()) {
+                        relay_since = None;
+                        probe_step = 0;
+                    } else if now.duration_since(*relay_since.get_or_insert(now)) >= DIRECT_REPROBE[probe_step] {
+                        self.trigger_holepunching();
+                        relay_since = Some(now);
+                        probe_step = (probe_step + 1).min(DIRECT_REPROBE.len()-1);
+                    }
+                }
                 _ = check_connections.tick() => {
-                    self.check_connections();
+                    if !self.state.selected_path.as_ref().is_some_and(|path| path.is_relay()) {
+                        self.check_connections();
+                    }
                 }
                 _ = &mut idle_timeout => {
                     if self.is_idle(&inbox) {
@@ -415,6 +444,8 @@ impl RemoteStateActor {
                 path_state: path_state_sender,
                 paths: Default::default(),
                 has_been_direct: false,
+                samples: Default::default(),
+                traffic: 0,
             })
             .into_mut();
 
@@ -743,6 +774,37 @@ impl RemoteStateActor {
             self.state
                 .open_path_on_conn(*conn_id, conn_state, &conn, open_addr);
         }
+    }
+
+    fn sample_paths(&mut self, now: Instant) -> bool {
+        let mut active = false;
+        for state in self.connections.values_mut() {
+            let Some(conn) = state.handle.upgrade() else {
+                continue;
+            };
+            let mut traffic = 0;
+            for id in state.paths.keys() {
+                if let Some(stats) = conn.path_stats(*id) {
+                    traffic += stats.frame_tx.stream
+                        + stats.frame_rx.stream
+                        + stats.frame_tx.datagram
+                        + stats.frame_rx.datagram;
+                    state.samples.entry(*id).or_default().observe(now, &stats);
+                }
+            }
+            if traffic != state.traffic {
+                active = true;
+                state.traffic = traffic;
+                for (id, addr) in &state.paths {
+                    if Some(addr) != self.state.selected_path.as_ref()
+                        && let Some(path) = conn.path(*id)
+                    {
+                        let _ = path.ping();
+                    }
+                }
+            }
+        }
+        active
     }
 
     /// Handles regularly checking if any paths need hole punching currently
@@ -1232,6 +1294,42 @@ struct ConnectionState {
     ///
     /// Used for recording metrics.
     has_been_direct: bool,
+    samples: FxHashMap<PathId, LossWindow>,
+    traffic: u64,
+}
+
+#[derive(Debug, Default)]
+struct LossWindow {
+    samples: VecDeque<(Instant, u64, u64)>,
+    percent: Option<f64>,
+}
+
+impl LossWindow {
+    fn observe(&mut self, now: Instant, stats: &PathStats) {
+        let sent = stats.udp_tx.datagrams;
+        let lost = stats.lost_packets;
+        while self
+            .samples
+            .get(1)
+            .is_some_and(|(time, _, _)| now.duration_since(*time) >= LOSS_WINDOW)
+        {
+            self.samples.pop_front();
+        }
+        if let Some(&(time, old_sent, old_lost)) = self.samples.front()
+            && now.duration_since(time) >= LOSS_WINDOW
+            && sent > old_sent
+        {
+            self.percent =
+                Some(100.0 * lost.saturating_sub(old_lost) as f64 / (sent - old_sent) as f64);
+        }
+        if self
+            .samples
+            .back()
+            .is_none_or(|(last, _, _)| now.duration_since(*last) >= QUALITY_INTERVAL / 2)
+        {
+            self.samples.push_back((now, sent, lost));
+        }
+    }
 }
 
 impl ConnectionState {
@@ -1267,6 +1365,7 @@ impl ConnectionState {
         path_id: &PathId,
         conn: &noq::Connection,
     ) -> Option<transports::FourTuple> {
+        self.samples.remove(path_id);
         let addr = self.paths.remove(path_id)?;
         self.path_state.record_abandoned(*path_id, conn);
         Some(addr)
@@ -1334,7 +1433,12 @@ impl<'a> PathSelectionContext<'a> {
                     .filter_map(|state| state.handle.upgrade().map(|conn| (state, conn)))
                     .flat_map(|(state, conn)| {
                         state.paths.iter().map(move |(path_id, addr)| {
-                            PathSelectionData::live(addr, *path_id, conn.clone())
+                            PathSelectionData::live(
+                                addr,
+                                *path_id,
+                                conn.clone(),
+                                state.samples.get(path_id).and_then(|s| s.percent),
+                            )
                         })
                     }),
             ),
@@ -1355,6 +1459,7 @@ pub struct PathSelectionData<'a> {
     network_path: &'a transports::FourTuple,
     #[debug(skip)]
     source: StatsSource,
+    loss_percent: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -1375,9 +1480,11 @@ impl<'a> PathSelectionData<'a> {
         network_path: &'a transports::FourTuple,
         path_id: PathId,
         conn: noq::Connection,
+        loss_percent: Option<f64>,
     ) -> Self {
         Self {
             network_path,
+            loss_percent,
             source: StatsSource::Live { path_id, conn },
         }
     }
@@ -1394,7 +1501,12 @@ impl<'a> PathSelectionData<'a> {
         Self {
             network_path,
             source: StatsSource::Test(stats.map(Box::new)),
+            loss_percent: None,
         }
+    }
+
+    pub(crate) fn loss_percent(&self) -> Option<f64> {
+        self.loss_percent
     }
 
     /// The network path of the candidate path.

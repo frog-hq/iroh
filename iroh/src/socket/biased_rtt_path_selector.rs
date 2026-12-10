@@ -1,9 +1,4 @@
 //! Default [`PathSelector`] implementation.
-//!
-//! [`BiasedRttPathSelector`] preserves iroh's historical "lowest biased RTT wins, with
-//! stickiness against flapping" behaviour and is what's installed when no custom
-//! selector is provided.
-
 use std::{sync::Arc, time::Duration};
 
 use rustc_hash::FxHashMap;
@@ -22,17 +17,17 @@ const IPV6_RTT_ADVANTAGE: Duration = Duration::from_millis(3);
 /// happens when its biased RTT is at least this much better than the current path's.
 const RTT_SWITCHING_MIN: Duration = Duration::from_millis(5);
 
-/// Whether a transport is a primary path or a backup.
-///
-/// Primary paths are used preferentially.  Backup paths are only used when no primary
-/// path is available.  This is independent of the QUIC `PathStatus`; today the only
-/// transport classified as backup is the relay transport.
+const DIRECT_RTT_FLOOR: Duration = Duration::from_millis(180);
+const DIRECT_RTT_SLACK: Duration = Duration::from_millis(80);
+const DIRECT_RTT_FACTOR: f64 = 1.8;
+const DIRECT_LOSS_PERCENT: f64 = 5.0;
+const HEALTHY_RELAY_LOSS_PERCENT: f64 = 1.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum TransportType {
-    /// A primary path: used whenever available.
     Primary,
-    /// A backup path: only used when no primary path is available.
     Backup,
+    Degraded,
 }
 
 /// Bias configuration for a single transport kind.
@@ -78,14 +73,6 @@ impl TransportBias {
 
 /// The default [`PathSelector`] used by iroh.
 ///
-/// Sorts paths by `(transport_type, biased_rtt)` (primary tier wins, then lowest biased
-/// RTT).  Within the same tier, switching only happens once a candidate's biased RTT is
-/// at least 5ms better than the currently-selected path — this avoids flapping under
-/// jitter.  Across tiers, switching is immediate.
-///
-/// The biases are configured per [`AddrKind`].  Defaults: IPv4 and IPv6 are primary
-/// (IPv6 has a 3ms RTT advantage), Relay is backup, custom transports are primary with
-/// no advantage.
 #[derive(Debug, Clone)]
 pub(crate) struct BiasedRttPathSelector {
     biases: Arc<FxHashMap<AddrKind, TransportBias>>,
@@ -135,24 +122,47 @@ impl BiasedRttPathSelector {
 
 impl PathSelector for BiasedRttPathSelector {
     fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
-        // Single pass: track the best candidate by sort key, and the best (lowest)
-        // sort key seen for the currently-selected address.  When the same address
-        // appears multiple times (one path per connection), `min` over `sort_key`
-        // naturally picks the lowest-RTT instance — no separate aggregation needed.
+        let paths: Vec<_> = ctx
+            .paths()
+            .filter_map(|path| {
+                let stats = path.stats()?;
+                Some((path, stats.rtt))
+            })
+            .collect();
+        let healthy_relay_rtt = paths
+            .iter()
+            .filter(|(path, _)| {
+                path.network_path().is_relay()
+                    && path.loss_percent().unwrap_or_default() < HEALTHY_RELAY_LOSS_PERCENT
+            })
+            .map(|(_, rtt)| *rtt)
+            .min();
         let current = ctx.current();
         let mut best: Option<(PathSelectionData<'_>, (TransportType, i128))> = None;
         let mut current_key: Option<(TransportType, i128)> = None;
 
         trace!("dumping path RTTs");
-        for psd in ctx.paths() {
+        for (psd, rtt) in paths {
             let network_path = psd.network_path();
-            // Skip paths whose stats can't be read (e.g. closed concurrently with select).
-            let Some(stats) = psd.stats() else {
-                continue;
-            };
-            let rtt = stats.rtt;
-            trace!(%network_path, ?rtt);
-            let key = self.sort_key(network_path, rtt);
+            let mut key = self.sort_key(network_path, rtt);
+            if network_path.is_ip()
+                && healthy_relay_rtt.is_some_and(|relay_rtt| {
+                    rtt > DIRECT_RTT_FLOOR
+                        .max(relay_rtt.mul_f64(DIRECT_RTT_FACTOR) + DIRECT_RTT_SLACK)
+                        || psd
+                            .loss_percent()
+                            .is_some_and(|loss| loss >= DIRECT_LOSS_PERCENT)
+                })
+            {
+                key.0 = TransportType::Degraded;
+            } else if network_path.is_relay()
+                && psd
+                    .loss_percent()
+                    .is_some_and(|loss| loss >= HEALTHY_RELAY_LOSS_PERCENT)
+            {
+                key.0 = TransportType::Degraded;
+            }
+            trace!(%network_path, ?rtt, loss_percent = ?psd.loss_percent());
 
             if Some(network_path) == current && current_key.is_none_or(|c| key < c) {
                 current_key = Some(key);
@@ -173,11 +183,9 @@ impl PathSelector for BiasedRttPathSelector {
             return selection;
         };
 
-        if current_tier != best_tier {
-            // Always switch across tiers (e.g. relay -> primary).
-            selection.set(&best_psd);
-        } else if best_biased + RTT_SWITCHING_MIN.as_nanos() as i128 <= current_biased {
-            // For the same tier, only switch when biased RTT is meaningfully better.
+        if current_tier != best_tier
+            || best_biased + RTT_SWITCHING_MIN.as_nanos() as i128 <= current_biased
+        {
             selection.set(&best_psd);
         }
         selection
@@ -262,23 +270,17 @@ mod tests {
     }
 
     #[test]
-    fn primary_wins_over_backup_regardless_of_rtt() {
-        let v4 = v4(1);
+    fn healthy_direct_is_preferred_and_extreme_rtt_fails_over() {
+        let direct = v4(1);
         let relay = relay(1);
-
-        // Primary tier beats backup tier even when the backup has a much lower RTT.
-        let chosen = select_with_default(None, vec![psd(&v4, 100), psd(&relay, 10)]);
-        assert!(matches!(
-            chosen.as_ref().map(|t| t.remote()),
-            Some(Addr::Ip(_))
-        ));
-
-        // Even more extreme: 1000ms primary still wins over 1ms backup.
-        let chosen = select_with_default(None, vec![psd(&v4, 1000), psd(&relay, 1)]);
-        assert!(matches!(
-            chosen.as_ref().map(|t| t.remote()),
-            Some(Addr::Ip(_))
-        ));
+        assert_eq!(
+            select_with_default(None, vec![psd(&direct, 100), psd(&relay, 10)]),
+            Some(direct.clone()),
+        );
+        assert_eq!(
+            select_with_default(Some(&direct), vec![psd(&direct, 332), psd(&relay, 110)]),
+            Some(relay.clone()),
+        );
     }
 
     #[test]

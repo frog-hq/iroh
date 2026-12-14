@@ -423,6 +423,9 @@ impl RemoteStateActor {
             RemoteStateMessage::NetworkChange { is_major } => {
                 self.handle_msg_network_change(is_major);
             }
+            RemoteStateMessage::ReprobePaths { conn } => {
+                self.handle_msg_reprobe_paths(conn);
+            }
         }
     }
 
@@ -514,6 +517,30 @@ impl RemoteStateActor {
         if is_major {
             self.trigger_holepunching();
         }
+    }
+
+    /// Handles [`RemoteStateMessage::ReprobePaths`].
+    ///
+    /// Pings every open path of the identified connection so loss detection
+    /// and RTT sampling resume immediately, then re-runs path selection.  No
+    /// socket is rebound and no per-path loss window is reset, so a silently
+    /// dead path keeps its existing timeline; the point is only to re-run
+    /// selection promptly when the connection has stopped transmitting and the
+    /// activity-driven quality ticks that normally drive `select_path` have
+    /// stopped with it.
+    fn handle_msg_reprobe_paths(&mut self, conn: usize) {
+        if let Some(conn_state) = self.connections.get(&ConnId(conn)) {
+            if let Some(noq_conn) = conn_state.handle.upgrade() {
+                for (path_id, addr) in &conn_state.paths {
+                    if let Some(path) = noq_conn.path(*path_id) {
+                        if let Err(err) = path.ping() {
+                            warn!(%err, %path_id, ?addr, "reprobe: failed to ping path");
+                        }
+                    }
+                }
+            }
+        }
+        self.select_path();
     }
 
     fn handle_connection_close(&mut self, conn_id: ConnId, closed: Closed) {
@@ -1294,6 +1321,19 @@ pub(crate) enum RemoteStateMessage {
     RemoteInfo(oneshot::Sender<RemoteInfo>),
     /// The network status has changed in some way
     NetworkChange { is_major: bool },
+    /// Re-probes the paths of one connection and re-runs path selection.
+    ///
+    /// Pings every open path of the connection with the given
+    /// [`noq::Connection::stable_id`] so loss detection and RTT sampling
+    /// refresh at once, then re-runs the path selector.  Unlike
+    /// [`NetworkChange`], this rebinds no sockets and resets no per-path loss
+    /// window, so a path that has gone silent is judged on its existing
+    /// timeline.  Used to revive selection on a connection that has stopped
+    /// transmitting (so the activity-driven quality ticks have stopped) after
+    /// its active path died abruptly.
+    ///
+    /// [`NetworkChange`]: RemoteStateMessage::NetworkChange
+    ReprobePaths { conn: usize },
 }
 
 /// Information about a holepunch attempt.

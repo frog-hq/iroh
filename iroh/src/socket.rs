@@ -230,6 +230,30 @@ impl Drop for EndpointInner {
     }
 }
 
+/// A cheap, cloneable handle a [`Connection`] keeps so it can ask its
+/// endpoint's actor to re-probe the connection's paths and re-run selection.
+///
+/// Holds only a channel to the actor, so it does not keep the
+/// [`EndpointInner`] alive.
+///
+/// [`Connection`]: crate::endpoint::Connection
+#[derive(Debug, Clone)]
+pub(crate) struct ReprobeHandle {
+    actor_sender: mpsc::Sender<ActorMessage>,
+}
+
+impl ReprobeHandle {
+    /// Asks the actor to re-probe the paths of the connection with the given
+    /// [`noq::Connection::stable_id`] and re-run selection, without rebinding
+    /// sockets.
+    pub(crate) async fn reprobe_paths(&self, remote: EndpointId, conn: usize) {
+        self.actor_sender
+            .send(ActorMessage::ReprobePaths { remote, conn })
+            .await
+            .ok();
+    }
+}
+
 /// Configuration for a [`noq::Endpoint`] that cannot be changed at runtime.
 #[derive(derive_more::Debug)]
 pub(crate) struct StaticConfig {
@@ -1305,6 +1329,16 @@ impl EndpointInner {
             .ok();
     }
 
+    /// Returns a cheap handle a [`Connection`] keeps to ask this endpoint's
+    /// actor to re-probe that connection's paths.
+    ///
+    /// [`Connection`]: crate::endpoint::Connection
+    pub(crate) fn reprobe_handle(&self) -> ReprobeHandle {
+        ReprobeHandle {
+            actor_sender: self.actor_sender.clone(),
+        }
+    }
+
     /// Resolves an [`EndpointAddr`] to an [`EndpointIdMappedAddr`] to connect to via [`EndpointInner::endpoint`].
     ///
     /// This starts a `RemoteStateActor` for the remote if not running already, and then checks
@@ -1397,6 +1431,12 @@ enum ActorMessage {
     /// Re-evaluate direct addresses, e.g. after configured external addresses changed.
     DirectAddrRefresh,
     ForceNetworkChange(bool),
+    /// Re-probe the paths of one connection and re-run selection, without
+    /// rebinding sockets.  `conn` is the [`noq::Connection::stable_id`].
+    ReprobePaths {
+        remote: EndpointId,
+        conn: usize,
+    },
 }
 
 /// State for polling until a default route is available after a network change.
@@ -1799,6 +1839,9 @@ impl Actor {
             }
             ActorMessage::ForceNetworkChange(is_major) => {
                 self.handle_network_change(is_major);
+            }
+            ActorMessage::ReprobePaths { remote, conn } => {
+                self.remote_map.reprobe_paths(remote, conn);
             }
         }
     }

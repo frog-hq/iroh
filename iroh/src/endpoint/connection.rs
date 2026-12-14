@@ -46,7 +46,7 @@ use crate::{
         },
     },
     socket::{
-        RemoteStateActorStoppedError,
+        RemoteStateActorStoppedError, ReprobeHandle,
         remote_map::{PathEventStream, PathList, PathListStream, PathStateReceiver},
         transports::{self, LocalTransportAddr},
     },
@@ -342,10 +342,15 @@ fn conn_from_noq_conn(
 
     // Check hooks
     let inner = ep.inner.clone();
+    let reprobe = ep.inner.reprobe_handle();
     Ok(async move {
         let paths = fut.await?;
         let conn = Connection {
-            data: HandshakeCompletedData { info, paths },
+            data: HandshakeCompletedData {
+                info,
+                paths,
+                reprobe,
+            },
             inner: conn,
         };
 
@@ -745,6 +750,7 @@ pub struct Connection<State: ConnectionState = HandshakeCompleted> {
 pub struct HandshakeCompletedData {
     info: StaticInfo,
     paths: PathStateReceiver,
+    reprobe: ReprobeHandle,
 }
 
 /// Static info from a completed TLS handshake.
@@ -1180,6 +1186,34 @@ impl Connection<HandshakeCompleted> {
     /// [`PathEvent::Lagged`]: crate::endpoint::PathEvent::Lagged
     pub fn path_events(&self) -> PathEventStream {
         self.data.paths.events()
+    }
+
+    /// Re-probes this connection's paths and re-runs path selection, without
+    /// rebinding any socket.
+    ///
+    /// Pings every open path so loss detection and RTT sampling refresh at
+    /// once, then re-runs the path selector.  Unlike [`Endpoint::resume_network`]
+    /// this keeps the existing sockets and every per-path loss window intact,
+    /// so a path that has gone silent is judged on its existing timeline rather
+    /// than re-detected from scratch after a rebind.
+    ///
+    /// Path selection is otherwise driven by transmit activity: when a
+    /// connection stops sending — as it does once its active path dies abruptly
+    /// and congestion control collapses — the activity-sampled quality ticks
+    /// that re-run selection stop with it, and the connection can sit on a dead
+    /// path.  Call this when application-level liveness (e.g. an expected media
+    /// or keep-alive stream) has gone quiet to re-evaluate paths immediately
+    /// and fail over to a healthy backup.
+    ///
+    /// This is a hint: it has no effect if the endpoint is closing or the
+    /// connection is gone.
+    ///
+    /// [`Endpoint::resume_network`]: crate::Endpoint::resume_network
+    pub async fn reprobe_paths(&self) {
+        self.data
+            .reprobe
+            .reprobe_paths(self.data.info.endpoint_id, self.inner.stable_id())
+            .await;
     }
 
     /// Returns the side of the connection (client or server).

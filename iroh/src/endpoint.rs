@@ -2590,6 +2590,188 @@ mod tests {
         Ok(())
     }
 
+    /// `Connection::reprobe_paths` re-runs path selection on a connection that
+    /// has stopped transmitting, and does so without rebinding the socket.
+    ///
+    /// Path selection is normally driven by transmit activity; a connection
+    /// that has gone quiet (as one does when its active path dies abruptly and
+    /// congestion control collapses) stops re-running selection, so a stale
+    /// selection can persist. This test stands up a real direct+relay
+    /// connection, lets it go quiet, then flips a hand-driven selector to
+    /// prefer the relay and asserts that `reprobe_paths` makes the selection
+    /// move promptly — far faster than the activity-sampled quality interval —
+    /// while the local bound socket address is unchanged (no rebind).
+    #[cfg(feature = "unstable-custom-transports")]
+    #[tokio::test]
+    #[traced_test]
+    async fn reprobe_paths_reselects_a_quiet_connection_without_rebinding() -> Result {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use crate::endpoint::transports::{PathSelection, PathSelectionContext, PathSelector};
+
+        /// A selector driven by the test: it prefers a direct (IP) path until
+        /// `prefer_relay` is set, then the relay path. It counts invocations so
+        /// the test can attribute a re-selection to `reprobe_paths` rather than
+        /// to an unrelated tick.
+        #[derive(Debug)]
+        struct Manual {
+            prefer_relay: Arc<AtomicBool>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl PathSelector for Manual {
+            fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let want_relay = self.prefer_relay.load(Ordering::Relaxed);
+                let pick = ctx
+                    .paths()
+                    .find(|p| {
+                        if want_relay {
+                            p.network_path().is_relay()
+                        } else {
+                            p.network_path().is_ip()
+                        }
+                    })
+                    .or_else(|| ctx.paths().next());
+                let mut selection = PathSelection::none();
+                if let Some(path) = pick {
+                    selection.set(&path);
+                }
+                selection
+            }
+        }
+
+        let (relay_map, _relay_url, _relay_server_guard) = run_relay_server().await?;
+        let (addr_tx, addr_rx) = oneshot::channel();
+
+        let prefer_relay = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let selector = Arc::new(Manual {
+            prefer_relay: prefer_relay.clone(),
+            calls: calls.clone(),
+        });
+
+        // The client holepunches and then stays quiet (sends no application
+        // data), so the connection has no transmit activity to drive selection.
+        async fn connect(relay_map: RelayMap, addr_rx: oneshot::Receiver<EndpointAddr>) -> Result {
+            let mut rng = ChaCha8Rng::seed_from_u64(0u64);
+            let secret = SecretKey::from_bytes(&rng.random());
+            let ep = Endpoint::builder(presets::N0)
+                .secret_key(secret)
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .relay_mode(RelayMode::Custom(relay_map))
+                .bind()
+                .await?;
+            let dst = addr_rx.await.anyerr()?;
+            let conn = ep.connect(dst, TEST_ALPN).await?;
+            // One byte each way brings up a direct path, then we stop.
+            let mut send = conn.open_uni().await.anyerr()?;
+            send.write_all(b"x").await.anyerr()?;
+            send.finish().anyerr()?;
+            conn.closed().await;
+            ep.close().await;
+            Ok(())
+        }
+
+        // The observer runs the hand-driven selector; after a direct path is
+        // up it flips to prefer the relay and asserts `reprobe_paths` moves the
+        // selection without a rebind.
+        async fn observe(
+            relay_map: RelayMap,
+            addr_tx: oneshot::Sender<EndpointAddr>,
+            selector: Arc<Manual>,
+            prefer_relay: Arc<AtomicBool>,
+            calls: Arc<AtomicUsize>,
+        ) -> Result {
+            let mut rng = ChaCha8Rng::seed_from_u64(1u64);
+            let secret = SecretKey::from_bytes(&rng.random());
+            let ep = Endpoint::builder(presets::N0)
+                .secret_key(secret)
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .relay_mode(RelayMode::Custom(relay_map))
+                .path_selector(selector)
+                .bind()
+                .await?;
+            ep.online().await;
+            let mut node_addr = ep.addr();
+            node_addr.addrs.retain(|addr| addr.is_relay());
+            addr_tx.send(node_addr).unwrap();
+
+            let conn = ep.accept().await.anyerr()?.await.anyerr()?;
+            let mut recv = conn.accept_uni().await.anyerr()?;
+            recv.read_to_end(1).await.anyerr()?;
+
+            // Wait until the selected path is the direct (IP) one.
+            let mut paths = conn.paths_stream();
+            let became_direct = tokio::time::timeout(Duration::from_secs(20), async {
+                while let Some(list) = paths.next().await {
+                    if list.iter().any(|p| p.is_selected() && p.is_ip()) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+            assert!(became_direct, "no direct path was selected");
+            drop(paths);
+
+            // Let the connection fall quiet, so only `reprobe_paths` can revive
+            // selection within the measurement window.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+
+            let bound_before = ep.bound_sockets();
+            let calls_before = calls.load(Ordering::Relaxed);
+
+            // The active path "dies": switch the selector's preference to the
+            // relay and ask the connection to re-probe.
+            prefer_relay.store(true, Ordering::Relaxed);
+            let started = Instant::now();
+            conn.reprobe_paths().await;
+
+            // The selection must move to the relay quickly — well under the
+            // activity-sampled quality interval that would otherwise be the only
+            // re-selection trigger on a quiet connection.
+            let mut paths = conn.paths_stream();
+            let switched = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(list) = paths.next().await {
+                    if list.iter().any(|p| p.is_selected() && p.is_relay()) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+
+            assert!(
+                switched,
+                "reprobe_paths did not move selection to the relay within 2s on a quiet connection",
+            );
+            assert!(
+                calls.load(Ordering::Relaxed) > calls_before,
+                "reprobe_paths did not re-run path selection",
+            );
+            assert_eq!(
+                ep.bound_sockets(),
+                bound_before,
+                "reprobe_paths rebound the socket",
+            );
+            info!(elapsed = ?started.elapsed(), "reprobe_paths moved selection to the relay");
+
+            conn.close(0u32.into(), b"bye");
+            ep.close().await;
+            Ok(())
+        }
+
+        let client_task = tokio::spawn(connect(relay_map.clone(), addr_rx));
+        observe(relay_map, addr_tx, selector, prefer_relay, calls).await?;
+        client_task.await.anyerr()??;
+        Ok(())
+    }
+
     #[tokio::test]
     #[traced_test]
     async fn endpoint_two_relay_only_no_ip() -> Result {

@@ -1843,4 +1843,139 @@ mod reprobe_tests {
         sample.observe(start + LOSS_WINDOW, &stats);
         assert!(!sample.stalled);
     }
+
+    #[cfg(not(wasm_browser))]
+    fn add_live_paths(actor: &mut RemoteStateActor, conn: &crate::endpoint::Connection) -> ConnId {
+        let transport = conn.watch_transport();
+        let id = ConnId(transport.stable_id());
+        let paths = conn
+            .paths()
+            .iter()
+            .map(|p| {
+                let addr = to_transports_addr(actor.state.endpoint_id, [p.remote_addr().clone()])
+                    .next()
+                    .unwrap();
+                (p.id(), transports::FourTuple::from_remote(addr))
+            })
+            .collect();
+        actor.connections.insert(
+            id,
+            ConnectionState {
+                handle: transport.weak_handle(),
+                path_state: PathStateSender::new().0,
+                paths,
+                has_been_direct: true,
+                samples: Default::default(),
+                traffic: 0,
+            },
+        );
+        id
+    }
+
+    #[cfg(not(wasm_browser))]
+    #[tokio::test]
+    async fn stall_is_rechecked_on_live_paths_and_excluded_for_one_selection() {
+        use crate::{
+            endpoint::Connection, socket::biased_rtt_path_selector::BiasedRttPathSelector,
+        };
+        for stalled_backup in [true, false] {
+            let (client, host, _guard) = Connection::watch_endpoints(true).await;
+            let (conn, _peer) = Connection::watch_pair(&client, &host, true).await;
+            let (other, _sibling) = Connection::watch_pair(&client, &host, true).await;
+            let local = n0_watcher::Watchable::new(BTreeSet::new());
+            let mut actor = RemoteStateActor::new(
+                host.id(),
+                local.watch(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Arc::new(BiasedRttPathSelector::default()),
+            );
+            let key = add_live_paths(&mut actor, &conn);
+            let sibling = add_live_paths(&mut actor, &other);
+            let paths = conn.paths();
+            let direct = paths.iter().find(|p| p.is_ip() && p.is_selected()).unwrap();
+            let backup = paths.iter().find(|p| p.is_relay()).unwrap();
+            let id = direct.id();
+            let received = direct.stats().udp_rx.datagrams;
+            let direct_addr = actor.connections[&key].paths[&id].clone();
+            let relay_addr = actor.connections[&key].paths[&backup.id()].clone();
+            assert!(
+                actor.connections[&sibling]
+                    .paths
+                    .values()
+                    .any(|addr| addr == &direct_addr)
+            );
+            let stall = StalledPath { id, received };
+            actor.state.selected_path = Some(direct_addr.clone());
+            actor.handle_msg_reprobe_paths(
+                key.0,
+                Some(StalledPath {
+                    received: received - 1,
+                    ..stall
+                }),
+            );
+            assert!(
+                !actor.connections[&key].samples[&id].stalled,
+                "late receive cancels failover"
+            );
+            actor.state.selected_path = Some(relay_addr.clone());
+            actor.handle_msg_reprobe_paths(key.0, Some(stall));
+            assert!(
+                !actor.connections[&key].samples[&id].stalled,
+                "old selection changed"
+            );
+            actor.state.selected_path = Some(direct_addr.clone());
+            if stalled_backup {
+                let stats = backup.stats();
+                assert!(stats.udp_rx.datagrams > 0 && stats.udp_tx.datagrams > 0);
+                actor
+                    .connections
+                    .get_mut(&key)
+                    .unwrap()
+                    .samples
+                    .get_mut(&backup.id())
+                    .unwrap()
+                    .rx_progress = Some((stats.udp_rx.datagrams, 0, Instant::now() - LOSS_WINDOW));
+                actor.handle_msg_reprobe_paths(key.0, Some(stall));
+                assert!(
+                    !actor.connections[&key].samples[&id].stalled,
+                    "no failover to stalled relay"
+                );
+                continue;
+            }
+            let failed_path = conn.watch_transport().path(id).unwrap();
+            let start = Instant::now();
+            actor.handle_msg_reprobe_paths(key.0, Some(stall));
+            assert!(
+                actor.connections[&key].samples[&id].stalled,
+                "confirmed data stall"
+            );
+            assert_eq!(
+                actor.state.selected_path.as_ref(),
+                Some(&relay_addr),
+                "exclude the whole failed route"
+            );
+            assert!(
+                matches!(
+                    failed_path.close(),
+                    Err(noq_proto::ClosePathError::ClosedPath)
+                ),
+                "retire the failed direct"
+            );
+            let until = actor.state.direct_hold_until.expect("direct cooldown");
+            assert!(until >= start + INITIAL_DIRECT_COOLDOWN);
+            actor.select_path();
+            assert_eq!(actor.state.selected_path.as_ref(), Some(&relay_addr));
+            assert_eq!(actor.state.direct_hold_until, Some(until));
+            actor.state.direct_hold_until = Some(Instant::now());
+            actor.select_path();
+            assert_eq!(
+                actor.state.selected_path.as_ref(),
+                Some(&direct_addr),
+                "exclusion expired"
+            );
+        }
+    }
 }

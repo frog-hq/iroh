@@ -205,3 +205,139 @@ mod tests {
         assert!(!watch.due(at + Duration::from_secs(4), PathId::MAX, &stats));
     }
 }
+
+#[cfg(all(test, not(wasm_browser)))]
+mod live_checks {
+    use iroh_relay::{server::Server, tls::CaTlsConfig};
+    use n0_future::StreamExt;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::{Endpoint, RelayMode, endpoint::presets, test_utils::run_relay_server};
+
+    const ALPN: &[u8] = b"n0/iroh/test";
+
+    impl Connection {
+        pub(crate) fn watch_transport(&self) -> &noq::Connection {
+            &self.inner
+        }
+
+        pub(crate) async fn watch_pair(
+            client: &Endpoint,
+            host: &Endpoint,
+            relay: bool,
+        ) -> (Self, Self) {
+            let mut addr = host.addr();
+            if relay {
+                addr.addrs.retain(|addr| addr.is_relay());
+            }
+            let (outgoing, incoming) = tokio::join!(client.connect(addr, ALPN), async {
+                host.accept().await.unwrap().await.unwrap()
+            },);
+            let conn = outgoing.unwrap();
+            let mut events = conn.paths_stream();
+            timeout(Duration::from_secs(15), async {
+                while let Some(paths) = events.next().await {
+                    if paths.iter().any(|p| p.is_selected() && p.is_ip())
+                        && paths.iter().any(|p| p.is_relay()) == relay
+                    {
+                        return;
+                    }
+                }
+                panic!("connection closed before direct selection");
+            })
+            .await
+            .expect("direct path");
+            drop(events);
+            (conn, incoming)
+        }
+
+        pub(crate) async fn watch_endpoints(relay: bool) -> (Endpoint, Endpoint, Option<Server>) {
+            let (mode, guard) = if relay {
+                let (map, _, guard) = run_relay_server().await.unwrap();
+                (RelayMode::Custom(map), Some(guard))
+            } else {
+                (RelayMode::Disabled, None)
+            };
+            let build = || {
+                Endpoint::builder(presets::Minimal)
+                    .alpns(vec![ALPN.to_vec()])
+                    .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                    .relay_mode(mode.clone())
+                    .bind()
+            };
+            let (client, host) = tokio::join!(build(), build());
+            let host = host.unwrap();
+            if relay {
+                host.online().await;
+            }
+            (client.unwrap(), host, guard)
+        }
+    }
+
+    #[tokio::test]
+    async fn check_needs_frozen_application_data_and_a_relay() {
+        for relay in [false, true] {
+            let (client, host, _guard) = Connection::watch_endpoints(relay).await;
+            let (conn, peer) = Connection::watch_pair(&client, &host, relay).await;
+            let mut watch = PathWatch::default();
+            watch.check(&conn).await;
+            watch.check(&conn).await;
+            assert!(!watch.probed && watch.outstanding.is_none());
+            conn.send_datagram(b"data".to_vec().into()).unwrap();
+            peer.read_datagram().await.unwrap();
+            tokio::time::sleep(MIN_DATA_STALL).await;
+            let paths = conn.paths();
+            let p = paths.iter().find(|p| p.is_ip() && p.is_selected()).unwrap();
+            let s = p.stats();
+            let sent = s.frame_tx.stream + s.frame_tx.datagram;
+            let received = s.udp_rx.datagrams;
+            assert!(sent > 0 && received > 0);
+            let timeout = data_stall_timeout(s.rtt);
+            assert_eq!(
+                data_stall_timeout(Duration::from_millis(5)),
+                Duration::from_millis(600)
+            );
+            assert_eq!(
+                data_stall_timeout(Duration::from_millis(200)),
+                Duration::from_millis(1875)
+            );
+            watch.previous = Some((p.id(), sent - 1, received - 1));
+            watch.outstanding = Some(Instant::now() - timeout);
+            watch.check(&conn).await;
+            assert!(
+                !watch.probed && watch.outstanding.is_none(),
+                "receive progress"
+            );
+            watch.previous = Some((p.id(), sent - 1, received));
+            watch.check(&conn).await;
+            assert_eq!(
+                watch.outstanding.is_some(),
+                relay,
+                "track flight only with backup"
+            );
+            assert!(!watch.probed);
+            watch.outstanding = Some(Instant::now() - timeout);
+            watch.check(&conn).await;
+            assert_eq!(watch.probed, relay, "one probe after a frozen data flight");
+            if relay {
+                let mut paths = conn.paths_stream();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while let Some(list) = paths.next().await {
+                        if list.iter().any(|p| p.is_selected() && p.is_relay()) {
+                            return;
+                        }
+                    }
+                    panic!("connection closed during failover");
+                })
+                .await
+                .expect("watch must drive the endpoint actor");
+                watch.check(&conn).await;
+                assert!(
+                    !watch.probed && watch.previous.is_none(),
+                    "no probe on relay"
+                );
+            }
+        }
+    }
+}

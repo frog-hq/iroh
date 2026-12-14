@@ -303,10 +303,15 @@ impl RemoteMap {
     /// Asks the running actor for `remote` to re-probe the paths of one
     /// connection and re-run selection.  No-op if no actor runs for `remote`
     /// (there is then nothing to re-probe); does not start one.
-    pub(super) fn reprobe_paths(&self, remote: EndpointId, conn: usize) {
+    pub(super) fn reprobe_paths(
+        &self,
+        remote: EndpointId,
+        conn: usize,
+        stalled: Option<super::StalledPath>,
+    ) {
         if let Some(sender) = self.senders.read_only().get(&remote) {
             sender
-                .try_send(RemoteStateMessage::ReprobePaths { conn })
+                .try_send(RemoteStateMessage::ReprobePaths { conn, stalled })
                 .ok();
         }
     }

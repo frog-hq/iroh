@@ -33,7 +33,7 @@ use crate::{
     address_lookup::{AddressLookupFailed, AddressLookupServices, Item as AddressLookupItem},
     endpoint::DirectAddr,
     socket::{
-        Metrics as SocketMetrics, RELAY_PATH_MAX_IDLE_TIMEOUT,
+        Metrics as SocketMetrics, RELAY_PATH_MAX_IDLE_TIMEOUT, StalledPath,
         mapped_addrs::{AddrMap, CustomMappedAddr, RelayMappedAddr},
         remote_map::remote_state::path_watcher::PathStateSender,
         transports::{self, OwnedTransmit, TransportsSender},
@@ -423,8 +423,8 @@ impl RemoteStateActor {
             RemoteStateMessage::NetworkChange { is_major } => {
                 self.handle_msg_network_change(is_major);
             }
-            RemoteStateMessage::ReprobePaths { conn } => {
-                self.handle_msg_reprobe_paths(conn);
+            RemoteStateMessage::ReprobePaths { conn, stalled } => {
+                self.handle_msg_reprobe_paths(conn, stalled);
             }
         }
     }
@@ -528,7 +528,7 @@ impl RemoteStateActor {
     /// selection promptly when the connection has stopped transmitting and the
     /// activity-driven quality ticks that normally drive `select_path` have
     /// stopped with it.
-    fn handle_msg_reprobe_paths(&mut self, conn: usize) {
+    fn handle_msg_reprobe_paths(&mut self, conn: usize, stalled: Option<StalledPath>) {
         let Some(state) = self.connections.get_mut(&ConnId(conn)) else {
             return;
         };
@@ -552,7 +552,25 @@ impl RemoteStateActor {
                 }
             }
         }
-        self.select_path();
+        let excluded = stalled.and_then(|stall| {
+            let addr = state.paths.get(&stall.id)?;
+            if !addr.is_ip()
+                || self.state.selected_path.as_ref() != Some(addr)
+                || connection.path(stall.id)?.stats().udp_rx.datagrams != stall.received
+                || !state.paths.iter().any(|(id, path)| {
+                    path.is_relay()
+                        && state.samples.get(id).is_some_and(|s| !s.stalled)
+                        && connection
+                            .path(*id)
+                            .is_some_and(|relay| relay.stats().udp_rx.datagrams > 0)
+                })
+            {
+                return None;
+            }
+            state.samples.get_mut(&stall.id)?.stalled = true;
+            Some(addr.clone())
+        });
+        self.select_path_excluding(excluded.as_ref());
     }
 
     fn handle_connection_close(&mut self, conn_id: ConnId, closed: Closed) {
@@ -733,9 +751,14 @@ impl RemoteStateActor {
     /// direct paths are closed for all connections.
     #[instrument(skip_all)]
     fn select_path(&mut self) {
+        self.select_path_excluding(None);
+    }
+
+    fn select_path_excluding(&mut self, excluded: Option<&transports::FourTuple>) {
         let current_path = self.state.selected_path.as_ref();
         let selected_addr = {
             let mut ctx = PathSelectionContext::new(current_path, &self.connections);
+            ctx.excluded = excluded;
             ctx.hold_direct = self
                 .state
                 .direct_hold_until
@@ -1345,7 +1368,10 @@ pub(crate) enum RemoteStateMessage {
     /// its active path died abruptly.
     ///
     /// [`NetworkChange`]: RemoteStateMessage::NetworkChange
-    ReprobePaths { conn: usize },
+    ReprobePaths {
+        conn: usize,
+        stalled: Option<StalledPath>,
+    },
 }
 
 /// Information about a holepunch attempt.
@@ -1489,6 +1515,7 @@ impl ConnectionState {
 pub struct PathSelectionContext<'a> {
     pub(crate) hold_direct: bool,
     current: Option<&'a transports::FourTuple>,
+    excluded: Option<&'a transports::FourTuple>,
     source: PathsSource<'a>,
 }
 
@@ -1510,6 +1537,7 @@ impl<'a> PathSelectionContext<'a> {
         Self {
             current,
             hold_direct: false,
+            excluded: None,
             source: PathsSource::Live(connections),
         }
     }
@@ -1523,6 +1551,7 @@ impl<'a> PathSelectionContext<'a> {
         Self {
             current,
             hold_direct: false,
+            excluded: None,
             source: PathsSource::Test(paths),
         }
     }
@@ -1559,18 +1588,21 @@ impl<'a> PathSelectionContext<'a> {
                 connections
                     .values()
                     .filter_map(|state| state.handle.upgrade().map(|conn| (state, conn)))
-                    .flat_map(|(state, conn)| {
-                        state.paths.iter().map(move |(path_id, addr)| {
-                            PathSelectionData::live(
-                                addr,
-                                *path_id,
-                                conn.clone(),
-                                state
-                                    .samples
-                                    .get(path_id)
-                                    .and_then(|s| if s.stalled { Some(100.0) } else { s.percent }),
-                            )
-                        })
+                    .flat_map(move |(state, conn)| {
+                        state
+                            .paths
+                            .iter()
+                            .filter(|(_, addr)| Some(*addr) != self.excluded)
+                            .map(move |(path_id, addr)| {
+                                PathSelectionData::live(
+                                    addr,
+                                    *path_id,
+                                    conn.clone(),
+                                    state.samples.get(path_id).and_then(|s| {
+                                        if s.stalled { Some(100.0) } else { s.percent }
+                                    }),
+                                )
+                            })
                     }),
             ),
             #[cfg(test)]
@@ -1795,7 +1827,7 @@ mod reprobe_tests {
             Default::default(),
             Arc::new(NoSelection),
         );
-        actor.handle_msg_reprobe_paths(0);
+        actor.handle_msg_reprobe_paths(0, None);
     }
 
     #[test]

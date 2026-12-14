@@ -2,6 +2,7 @@ use n0_future::time::{Duration, Instant};
 use noq::{PathId, PathStats};
 
 use super::Connection;
+use crate::socket::StalledPath;
 
 const MIN_DATA_STALL: Duration = Duration::from_millis(600);
 const DEFAULT_MAX_ACK_DELAY: Duration = Duration::from_millis(25);
@@ -15,12 +16,7 @@ pub struct PathWatch {
     previous: Option<(PathId, u64, u64)>,
     outstanding: Option<Instant>,
     probed: bool,
-    relays: Vec<(PathId, u64)>,
     backoff: Option<(Instant, Duration)>,
-}
-
-fn acknowledgements(stats: &PathStats) -> u64 {
-    stats.frame_rx.acks.saturating_add(stats.frame_rx.path_acks)
 }
 
 fn data_stall_timeout(rtt: Duration) -> Duration {
@@ -43,7 +39,6 @@ impl PathWatch {
         if path != id || received != rx || sent < tx {
             self.outstanding = None;
             self.probed = false;
-            self.relays.clear();
             if path != id {
                 self.backoff = None;
             }
@@ -64,14 +59,14 @@ impl PathWatch {
         }
         let delay = self
             .backoff
-            .filter(|(at, _)| now.duration_since(*at) < MAX_BACKOFF)
+            .filter(|(at, _)| now.duration_since(*at) < 2 * MAX_BACKOFF)
             .map_or(INITIAL_BACKOFF, |(_, delay)| (delay * 2).min(MAX_BACKOFF));
         self.backoff = Some((now, delay));
         self.probed = true;
         true
     }
 
-    #[doc = "Sample at the transfer cadence. Retire a stalled client IP path only after a relay answers the probe."]
+    #[doc = "Sample at the transfer cadence. Recheck a stalled client IP path with an established relay backup."]
     pub async fn check(&mut self, conn: &Connection) {
         let paths = conn.paths();
         let Some(path) = paths
@@ -85,22 +80,11 @@ impl PathWatch {
         let id = path.id();
         let stats = path.stats();
         if self.due(Instant::now(), id, &stats) {
-            self.relays.extend(
-                paths
-                    .iter()
-                    .filter(|p| p.is_relay())
-                    .map(|p| (p.id(), acknowledgements(&p.stats()))),
-            );
-            conn.reprobe_paths().await;
-        } else if self.relays.iter().any(|&(id, before)| {
-            paths
-                .get(id)
-                .is_some_and(|p| p.is_relay() && acknowledgements(&p.stats()) > before)
-        }) && let Some(direct) = conn.inner.path(id)
-            && direct.stats().udp_rx.datagrams == stats.udp_rx.datagrams
-        {
-            self.relays.clear();
-            let _ = direct.close();
+            conn.request_reprobe(Some(StalledPath {
+                id,
+                received: stats.udp_rx.datagrams,
+            }))
+            .await;
         }
     }
 }
@@ -137,6 +121,31 @@ mod tests {
         stats.udp_tx.datagrams += 1;
         assert!(!watch.due(at + Duration::from_secs(22), id, &stats));
         assert!(watch.due(at + Duration::from_secs(23), id, &stats));
+    }
+
+    #[test]
+    fn intermittent_replies_do_not_restart_the_probe_budget() {
+        let mut stats = lan();
+        let mut watch = PathWatch::default();
+        let mut at = Instant::now();
+        let id = PathId::ZERO;
+        assert!(!watch.due(at, id, &stats));
+        stats.frame_tx.stream += 1;
+        assert!(!watch.due(at, id, &stats));
+        at += MIN_DATA_STALL;
+        assert!(watch.due(at, id, &stats));
+        for delay in [2, 4, 8, 16, 16] {
+            stats.udp_rx.datagrams += 1;
+            assert!(!watch.due(at, id, &stats));
+            stats.frame_tx.stream += 1;
+            assert!(!watch.due(at, id, &stats));
+            at += Duration::from_secs(delay);
+            assert!(
+                !watch.due(at - Duration::from_millis(1), id, &stats),
+                "budget {delay}s"
+            );
+            assert!(watch.due(at, id, &stats));
+        }
     }
 
     #[test]

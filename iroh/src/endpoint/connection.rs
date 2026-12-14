@@ -46,7 +46,7 @@ use crate::{
         },
     },
     socket::{
-        RemoteStateActorStoppedError, ReprobeHandle,
+        RemoteStateActorStoppedError, ReprobeHandle, StalledPath,
         remote_map::{PathEventStream, PathList, PathListStream, PathStateReceiver},
         transports::{self, LocalTransportAddr},
     },
@@ -1213,9 +1213,13 @@ impl Connection<HandshakeCompleted> {
     ///
     /// [`Endpoint::resume_network`]: crate::Endpoint::resume_network
     pub async fn reprobe_paths(&self) {
+        self.request_reprobe(None).await;
+    }
+
+    async fn request_reprobe(&self, stalled: Option<StalledPath>) {
         self.data
             .reprobe
-            .reprobe_paths(self.data.info.endpoint_id, self.inner.stable_id())
+            .reprobe_paths(self.data.info.endpoint_id, self.inner.stable_id(), stalled)
             .await;
     }
 

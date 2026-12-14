@@ -242,13 +242,28 @@ pub(crate) struct ReprobeHandle {
     actor_sender: mpsc::Sender<ActorMessage>,
 }
 
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct StalledPath {
+    pub(crate) id: noq::PathId,
+    pub(crate) received: u64,
+}
+
 impl ReprobeHandle {
     /// Asks the actor to re-probe the paths of the connection with the given
     /// [`noq::Connection::stable_id`] and re-run selection, without rebinding
     /// sockets.
-    pub(crate) async fn reprobe_paths(&self, remote: EndpointId, conn: usize) {
+    pub(crate) async fn reprobe_paths(
+        &self,
+        remote: EndpointId,
+        conn: usize,
+        stalled: Option<StalledPath>,
+    ) {
         self.actor_sender
-            .send(ActorMessage::ReprobePaths { remote, conn })
+            .send(ActorMessage::ReprobePaths {
+                remote,
+                conn,
+                stalled,
+            })
             .await
             .ok();
     }
@@ -1436,6 +1451,7 @@ enum ActorMessage {
     ReprobePaths {
         remote: EndpointId,
         conn: usize,
+        stalled: Option<StalledPath>,
     },
 }
 
@@ -1840,8 +1856,12 @@ impl Actor {
             ActorMessage::ForceNetworkChange(is_major) => {
                 self.handle_network_change(is_major);
             }
-            ActorMessage::ReprobePaths { remote, conn } => {
-                self.remote_map.reprobe_paths(remote, conn);
+            ActorMessage::ReprobePaths {
+                remote,
+                conn,
+                stalled,
+            } => {
+                self.remote_map.reprobe_paths(remote, conn, stalled);
             }
         }
     }

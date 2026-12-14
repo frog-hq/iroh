@@ -97,7 +97,7 @@ pub use self::{
     connection::{
         Accept, Accepting, AlpnError, AuthenticationError, Connecting, ConnectingError, Connection,
         ConnectionState, HandshakeCompleted, Incoming, IncomingAddr, IncomingZeroRtt,
-        IncomingZeroRttConnection, OutgoingZeroRtt, OutgoingZeroRttConnection,
+        IncomingZeroRttConnection, OutgoingZeroRtt, OutgoingZeroRttConnection, PathWatch,
         RemoteEndpointIdError, RetryError, WeakConnectionHandle, ZeroRttStatus,
     },
     quic::{
@@ -2617,12 +2617,20 @@ mod tests {
         struct Manual {
             prefer_relay: Arc<AtomicBool>,
             calls: Arc<AtomicUsize>,
+            sampled: Arc<AtomicBool>,
         }
 
         impl PathSelector for Manual {
             fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 let want_relay = self.prefer_relay.load(Ordering::Relaxed);
+                if want_relay
+                    && ctx
+                        .oldest_sample()
+                        .is_some_and(|at| at.elapsed() < Duration::from_millis(500))
+                {
+                    self.sampled.store(true, Ordering::Relaxed);
+                }
                 let pick = ctx
                     .paths()
                     .find(|p| {
@@ -2649,6 +2657,7 @@ mod tests {
         let selector = Arc::new(Manual {
             prefer_relay: prefer_relay.clone(),
             calls: calls.clone(),
+            sampled: Default::default(),
         });
 
         // The client holepunches and then stays quiet (sends no application
@@ -2684,6 +2693,7 @@ mod tests {
             prefer_relay: Arc<AtomicBool>,
             calls: Arc<AtomicUsize>,
         ) -> Result {
+            let sampled = selector.sampled.clone();
             let mut rng = ChaCha8Rng::seed_from_u64(1u64);
             let secret = SecretKey::from_bytes(&rng.random());
             let ep = Endpoint::builder(presets::N0)
@@ -2722,6 +2732,11 @@ mod tests {
             // selection within the measurement window.
             tokio::time::sleep(Duration::from_secs(1)).await;
 
+            let ping_counts = conn
+                .paths()
+                .iter()
+                .map(|p| (p.id(), p.stats().frame_tx.ping))
+                .collect::<Vec<_>>();
             let bound_before = ep.bound_sockets();
             let calls_before = calls.load(Ordering::Relaxed);
 
@@ -2761,6 +2776,18 @@ mod tests {
             );
             info!(elapsed = ?started.elapsed(), "reprobe_paths moved selection to the relay");
 
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let both_pinged = ping_counts.len() >= 2
+                && ping_counts.iter().all(|(id, count)| {
+                    conn.paths()
+                        .get(*id)
+                        .is_some_and(|p| p.stats().frame_tx.ping > *count)
+                });
+            assert!(
+                sampled.load(Ordering::Relaxed) && both_pinged,
+                "sample before selection and ping each path: sampled={} pinged={both_pinged}",
+                sampled.load(Ordering::Relaxed)
+            );
             conn.close(0u32.into(), b"bye");
             ep.close().await;
             Ok(())

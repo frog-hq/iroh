@@ -529,14 +529,26 @@ impl RemoteStateActor {
     /// activity-driven quality ticks that normally drive `select_path` have
     /// stopped with it.
     fn handle_msg_reprobe_paths(&mut self, conn: usize) {
-        if let Some(conn_state) = self.connections.get(&ConnId(conn)) {
-            if let Some(noq_conn) = conn_state.handle.upgrade() {
-                for (path_id, addr) in &conn_state.paths {
-                    if let Some(path) = noq_conn.path(*path_id) {
-                        if let Err(err) = path.ping() {
-                            warn!(%err, %path_id, ?addr, "reprobe: failed to ping path");
-                        }
-                    }
+        let Some(state) = self.connections.get_mut(&ConnId(conn)) else {
+            return;
+        };
+        let Some(connection) = state
+            .handle
+            .upgrade()
+            .filter(|c| c.close_reason().is_none())
+        else {
+            return;
+        };
+        let now = Instant::now();
+        for (id, addr) in &state.paths {
+            if let Some(path) = connection.path(*id) {
+                state
+                    .samples
+                    .entry(*id)
+                    .or_default()
+                    .observe(now, &path.stats());
+                if let Err(err) = path.ping() {
+                    warn!(%err, path_id = %id, ?addr, "reprobe: failed to ping path");
                 }
             }
         }
@@ -1515,6 +1527,23 @@ impl<'a> PathSelectionContext<'a> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn oldest_sample(&self) -> Option<Instant> {
+        let PathsSource::Live(connections) = &self.source else {
+            return None;
+        };
+        connections
+            .values()
+            .flat_map(|state| {
+                state
+                    .paths
+                    .keys()
+                    .map(|id| state.samples.get(id)?.samples.back().map(|s| s.0))
+            })
+            .min()
+            .flatten()
+    }
+
     /// The path currently considered the preferred path to the remote endpoint, if any.
     pub fn current(&self) -> Option<&transports::FourTuple> {
         self.current
@@ -1740,5 +1769,46 @@ async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<O
     match maybe_stream {
         None => None,
         Some(s) => Some(s.next().await),
+    }
+}
+
+#[cfg(test)]
+mod reprobe_tests {
+    use super::*;
+
+    #[test]
+    fn a_removed_connection_cannot_reselect_a_sibling() {
+        #[derive(Debug)]
+        struct NoSelection;
+        impl PathSelector for NoSelection {
+            fn select(&self, _: &PathSelectionContext<'_>) -> PathSelection {
+                panic!("reprobe for a removed connection invoked the selector")
+            }
+        }
+        let local = n0_watcher::Watchable::new(BTreeSet::new());
+        let mut actor = RemoteStateActor::new(
+            iroh_base::SecretKey::from_bytes(&[7; 32]).public(),
+            local.watch(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Arc::new(NoSelection),
+        );
+        actor.handle_msg_reprobe_paths(0);
+    }
+
+    #[test]
+    fn stalled_path_retains_the_original_loss_window_fallback() {
+        let mut sample = LossWindow::default();
+        let mut stats = PathStats::default();
+        let start = Instant::now();
+        sample.observe(start, &stats);
+        stats.udp_tx.datagrams += 1;
+        sample.observe(start + LOSS_WINDOW, &stats);
+        assert!(sample.stalled);
+        stats.udp_rx.datagrams += 1;
+        sample.observe(start + LOSS_WINDOW, &stats);
+        assert!(!sample.stalled);
     }
 }

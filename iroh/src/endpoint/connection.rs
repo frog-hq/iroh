@@ -772,6 +772,9 @@ pub struct OutgoingZeroRttData {
     accepted: Shared<BoxFuture<Result<ZeroRttStatus, ConnectingError>>>,
 }
 
+mod path_watch;
+pub use path_watch::PathWatch;
+
 mod sealed {
     pub trait Sealed {}
 }

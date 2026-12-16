@@ -123,6 +123,9 @@ impl PathData {
 
 #[derive(Default, Debug, Clone)]
 struct State {
+    ip_paths_opened: u64,
+    holepunch_attempts: u64,
+    holepunch_rounds: u64,
     list: SmallVec<[PathData; 4]>,
     selected: Option<PathId>,
     closed: bool,
@@ -166,6 +169,12 @@ impl PathStateSender {
         (sender, receiver)
     }
 
+    pub(super) fn record_holepunch(&self, started: bool) {
+        let mut state = self.shared.state.lock().expect("poisoned");
+        state.holepunch_attempts += 1;
+        state.holepunch_rounds += u64::from(started);
+    }
+
     /// Records a newly-opened path and emits [`PathEvent::Opened`].
     pub(super) fn record_opened(
         &self,
@@ -184,7 +193,10 @@ impl PathStateSender {
             };
             match state.list.iter().position(|e| e.handle.id() == id) {
                 Some(idx) => state.list[idx] = entry,
-                None => state.list.push(entry),
+                None => {
+                    state.ip_paths_opened += u64::from(network_path.is_ip());
+                    state.list.push(entry);
+                }
             }
         }
         self.shared.notify.notify_waiters();
@@ -360,6 +372,19 @@ pub struct PathList<'conn> {
 }
 
 impl<'conn> PathList<'conn> {
+    /// Number of IP paths opened on this connection, including paths that have closed.
+    pub fn ip_paths_opened(&self) -> u64 {
+        self.snapshot.ip_paths_opened
+    }
+
+    /// Local NAT traversal attempts and successfully initiated rounds for the peer while connected.
+    pub fn holepunch_counts(&self) -> (u64, u64) {
+        (
+            self.snapshot.holepunch_attempts,
+            self.snapshot.holepunch_rounds,
+        )
+    }
+
     /// Returns the number of open paths.
     pub fn len(&self) -> usize {
         self.snapshot.list.len()

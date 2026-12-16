@@ -667,7 +667,10 @@ impl RemoteStateActor {
             }
         }
 
-        self.state.do_holepunching(conn);
+        let started = self.state.do_holepunching(conn);
+        for state in self.connections.values() {
+            state.path_state.record_holepunch(started);
+        }
     }
 
     #[instrument(skip(self))]
@@ -1093,7 +1096,7 @@ impl State {
 
     /// Unconditionally perform holepunching.
     #[instrument(skip_all)]
-    fn do_holepunching(&mut self, conn: noq::Connection) {
+    fn do_holepunching(&mut self, conn: noq::Connection) -> bool {
         self.metrics.holepunch_attempts.inc();
         let local_candidates = self.local_candidates();
         match conn.initiate_nat_traversal_round() {
@@ -1114,6 +1117,7 @@ impl State {
                     local_candidates,
                     remote_candidates,
                 });
+                true
             }
             Err(err) => {
                 debug!("failed to initiate NAT traversal: {err:#}");
@@ -1133,6 +1137,7 @@ impl State {
                         self.scheduled_holepunch = Some(next_hp);
                     }
                 }
+                false
             }
         }
     }

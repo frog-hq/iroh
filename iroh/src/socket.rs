@@ -400,6 +400,7 @@ pub(crate) struct Socket {
     /// Local addresses
     local_addrs_watch: LocalAddrsWatch,
     home_relay_watch: HomeRelayWatcher,
+    relay_holds: tokio::sync::watch::Sender<BTreeMap<RelayUrl, usize>>,
     /// Currently bound IP addresses of all sockets
     #[cfg(not(wasm_browser))]
     ip_bind_addrs: Vec<SocketAddr>,
@@ -424,7 +425,40 @@ pub(crate) struct Socket {
     pub(crate) span: Span,
 }
 
+struct RelayHold {
+    relay: RelayUrl,
+    holds: tokio::sync::watch::Sender<BTreeMap<RelayUrl, usize>>,
+}
+
+impl Drop for RelayHold {
+    fn drop(&mut self) {
+        self.holds.send_if_modified(|holds| {
+            if let Some(n) = holds.get_mut(&self.relay) {
+                *n -= 1;
+                if *n == 0 {
+                    holds.remove(&self.relay);
+                    return true;
+                }
+            }
+            false
+        });
+    }
+}
+
 impl Socket {
+    pub(crate) fn hold_relay(&self, relay: &RelayUrl) -> Option<impl Drop + Send + Sync + use<>> {
+        self.relay_map.get(relay)?;
+        self.relay_holds.send_if_modified(|holds| {
+            let n = holds.entry(relay.clone()).or_default();
+            *n += 1;
+            *n == 1
+        });
+        Some(RelayHold {
+            relay: relay.clone(),
+            holds: self.relay_holds.clone(),
+        })
+    }
+
     /// Returns the relay endpoint we are connected to, that has the best latency.
     ///
     /// If `None`, then we are not connected to any relay endpoints.
@@ -980,6 +1014,7 @@ impl EndpointInner {
         let shutdown_state = ShutdownState::default();
         let shutdown_token = shutdown_state.at_endpoint_closed.child_token();
 
+        let relay_holds = relay_actor_config.my_relay.holds.clone();
         let transports = Transports::bind(
             &transport_configs,
             relay_actor_config,
@@ -1047,6 +1082,7 @@ impl EndpointInner {
             metrics: metrics.clone(),
             local_addrs_watch: transports.local_addrs_watch(),
             home_relay_watch,
+            relay_holds,
             #[cfg(not(wasm_browser))]
             ip_bind_addrs: transports.ip_bind_addrs(),
             tls_config: tls_config.clone(),

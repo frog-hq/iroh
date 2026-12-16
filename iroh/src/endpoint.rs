@@ -1460,6 +1460,12 @@ impl Endpoint {
         self.inner.home_relay_status()
     }
 
+    /// Keeps a configured relay connected without advertising it as a home until the last guard drops.
+    #[must_use]
+    pub fn hold_relay(&self, relay: &RelayUrl) -> Option<impl Drop + Send + Sync + use<>> {
+        self.inner.hold_relay(relay)
+    }
+
     /// Returns a [`Watcher`] for any net report runs from this [`Endpoint`].
     ///
     /// <div class="warning">

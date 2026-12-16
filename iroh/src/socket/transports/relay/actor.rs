@@ -954,6 +954,7 @@ impl Eq for RelayConnectionState {}
 #[derive(Debug, Clone)]
 pub(crate) struct HomeRelayWatch {
     inner: Watchable<Vec<RelayStatus>>,
+    pub(crate) holds: tokio::sync::watch::Sender<BTreeMap<RelayUrl, usize>>,
     writers: Arc<std::sync::Mutex<()>>,
 }
 
@@ -961,6 +962,7 @@ impl Default for HomeRelayWatch {
     fn default() -> Self {
         Self {
             inner: Watchable::new(Vec::new()),
+            holds: tokio::sync::watch::channel(BTreeMap::new()).0,
             writers: Default::default(),
         }
     }
@@ -1030,6 +1032,8 @@ impl RelayActor {
     ) {
         // When this future is present, it is sending pending datagrams to an
         // ActiveRelayActor.  We can not process further datagrams during this time.
+        let mut holds = self.config.my_relay.holds.subscribe();
+        holds.mark_changed();
         let mut datagram_send_fut = std::pin::pin!(MaybeFuture::None);
 
         loop {
@@ -1051,6 +1055,9 @@ impl RelayActor {
                         Err(err) => error!("ActiveRelayActor failed: {err:#?}"),
                     }
                     self.reap_active_relays();
+                }
+                Ok(()) = holds.changed() => {
+                    self.update_residents().await;
                 }
                 msg = receiver.recv() => {
                     let Some(msg) = msg else {
@@ -1165,6 +1172,22 @@ impl RelayActor {
         }
         self.config.metrics.relay_home_change.inc();
         self.config.my_relay.update_homes(&homes);
+        self.update_residents().await;
+    }
+
+    fn residents(&self) -> BTreeSet<RelayUrl> {
+        self.config
+            .my_relay
+            .inner
+            .get()
+            .iter()
+            .map(|s| s.url().clone())
+            .chain(self.config.my_relay.holds.borrow().keys().cloned())
+            .collect()
+    }
+
+    async fn update_residents(&mut self) {
+        let homes = self.residents();
         n0_future::join_all(self.active_relays.iter().map(|(url, handle)| {
             let is_home = homes.contains(url);
             async move {
@@ -1233,7 +1256,8 @@ impl RelayActor {
             Some(e) => e.clone(),
             None => {
                 let handle = self.start_active_relay(url.clone());
-                if self.config.my_relay.contains(&url)
+                if (self.config.my_relay.contains(&url)
+                    || self.config.my_relay.holds.borrow().contains_key(&url))
                     && let Err(err) = handle
                         .inbox_addr
                         .try_send(ActiveRelayMessage::SetHomeRelay(true))
@@ -1346,9 +1370,8 @@ impl RelayActor {
         self.active_relays
             .retain(|_url, handle| !handle.inbox_addr.is_closed());
 
-        // Make sure home relay exists
-        for status in self.config.my_relay.inner.get() {
-            self.active_relay_handle(status.url().clone());
+        for url in self.residents() {
+            self.active_relay_handle(url);
         }
         self.log_active_relay();
     }

@@ -1087,6 +1087,22 @@ impl Endpoint {
         alpn: &[u8],
         remote_cost_ms: &std::collections::BTreeMap<String, u64>,
     ) -> Result<Connection, ConnectError> {
+        self.connect_with_relay_costs_and_opts(addr, alpn, remote_cost_ms, Default::default())
+            .await
+    }
+
+    #[cfg(feature = "unstable-net-report")]
+    /// Connects with the supplied handshake options and a head start for the lowest-cost relay.
+    pub async fn connect_with_relay_costs_and_opts(
+        &self,
+        addr: EndpointAddr,
+        alpn: &[u8],
+        remote_cost_ms: &std::collections::BTreeMap<String, u64>,
+        options: ConnectOptions,
+    ) -> Result<Connection, ConnectError> {
+        let connect = |addr| async move {
+            Ok::<_, ConnectError>(self.connect_with_opts(addr, alpn, options).await?.await?)
+        };
         const FALLBACK_DELAY: std::time::Duration = std::time::Duration::from_millis(120);
         let preferred = self.net_report().get().and_then(|report| {
             report
@@ -1107,13 +1123,13 @@ impl Endpoint {
                 .map(|(_, url)| url)
         });
         let Some(preferred) = preferred.filter(|_| addr.relay_urls().count() > 1) else {
-            return self.connect(addr, alpn).await;
+            return connect(addr).await;
         };
         let mut first = addr.clone();
         first
             .addrs
             .retain(|hint| !matches!(hint, TransportAddr::Relay(url) if url != &preferred));
-        let attempt = self.connect(first, alpn);
+        let attempt = connect(first);
         tokio::pin!(attempt);
         let early = tokio::select! {
             result = &mut attempt => Some(result),

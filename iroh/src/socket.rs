@@ -189,6 +189,7 @@ pub(crate) struct Options {
     pub(crate) hooks: EndpointHooksList,
     pub(crate) path_selector: Arc<dyn PathSelector>,
     pub(crate) secondary_home_relay: bool,
+    pub(crate) local_address_filter: Option<fn(&str, std::net::IpAddr) -> bool>,
     pub(crate) portmapper_config: portmapper::PortmapperConfig,
     pub(crate) net_report_config: crate::net_report::NetReportConfig,
 
@@ -965,6 +966,7 @@ impl EndpointInner {
             hooks,
             path_selector,
             secondary_home_relay,
+            local_address_filter,
             portmapper_config,
             net_report_config,
             static_config,
@@ -1166,6 +1168,7 @@ impl EndpointInner {
             periodic_re_stun_timer: new_re_stun_timer(false),
             network_monitor,
             local_interfaces_watcher,
+            local_address_filter,
             direct_addr_update_state,
             transports_network_change,
             direct_addr_done_rx,
@@ -1563,6 +1566,8 @@ struct Actor {
     network_monitor: netmon::Monitor,
     /// Watcher for changes to the local network interfaces, IP addresses and routes.
     local_interfaces_watcher: n0_watcher::Direct<netmon::State>,
+    #[cfg_attr(wasm_browser, allow(dead_code))]
+    local_address_filter: Option<fn(&str, std::net::IpAddr) -> bool>,
     transports_network_change: transports::NetworkChangeSender,
     /// Indicates the direct addr update state.
     direct_addr_update_state: DirectAddrUpdateState,
@@ -2041,6 +2046,17 @@ impl Actor {
             }
 
             for ip in ips {
+                if let Some(filter) = self.local_address_filter {
+                    let mut names = netmon_state
+                        .interfaces
+                        .values()
+                        .filter(|iface| iface.addrs().any(|addr| addr.addr() == ip))
+                        .map(|iface| iface.name())
+                        .peekable();
+                    if names.peek().is_some() && !names.any(|name| filter(name, ip)) {
+                        continue;
+                    }
+                }
                 let port_if_unspecified = match ip {
                     IpAddr::V4(_) => has_ipv4_unspecified,
                     IpAddr::V6(_) => has_ipv6_unspecified,
@@ -2282,6 +2298,7 @@ mod tests {
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
             secondary_home_relay: false,
+            local_address_filter: None,
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             static_config,
@@ -2699,6 +2716,7 @@ mod tests {
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
             secondary_home_relay: false,
+            local_address_filter: None,
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             static_config,

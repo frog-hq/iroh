@@ -145,6 +145,7 @@ pub struct Builder {
     hooks: EndpointHooksList,
     path_selector: Arc<dyn PathSelector>,
     secondary_home_relay: bool,
+    local_address_filter: Option<fn(&str, std::net::IpAddr) -> bool>,
     portmapper_config: PortmapperConfig,
     net_report_config: NetReportConfig,
     crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
@@ -214,6 +215,7 @@ impl Builder {
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
             secondary_home_relay: false,
+            local_address_filter: None,
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             crypto_provider: None,
@@ -278,6 +280,7 @@ impl Builder {
             hooks: self.hooks,
             path_selector: self.path_selector,
             secondary_home_relay: self.secondary_home_relay,
+            local_address_filter: self.local_address_filter,
             portmapper_config: self.portmapper_config,
             net_report_config: self.net_report_config,
             static_config,
@@ -504,6 +507,13 @@ impl Builder {
     /// Maintain a second home connection when two relays respond to probes.
     pub fn secondary_home_relay(mut self, enabled: bool) -> Self {
         self.secondary_home_relay = enabled;
+        self
+    }
+
+    /// Filters automatically discovered interface addresses before publication and NAT traversal.
+    #[cfg(not(wasm_browser))]
+    pub fn local_address_filter(mut self, filter: fn(&str, std::net::IpAddr) -> bool) -> Self {
+        self.local_address_filter = Some(filter);
         self
     }
 
